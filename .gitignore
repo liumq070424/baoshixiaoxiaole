@@ -1,0 +1,30 @@
+# 构建产物
+build/
+out/
+cmake-build-*/
+CMakeFiles/
+CMakeCache.txt
+
+# Visual Studio / VS Code
+.vs/
+*.user
+*.suo
+*.sln
+*.vcxproj*
+.vscode/
+
+# 编译中间文件
+*.obj
+*.o
+*.exe
+*.pdb
+*.ilk
+*.idb
+*.tlog
+*.log
+*.exp
+*.lib
+
+# 系统文件
+Thumbs.db
+.DS_Store
