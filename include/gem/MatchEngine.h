@@ -1,0 +1,20 @@
+﻿#ifndef GEM_MATCH_ENGINE_H
+#define GEM_MATCH_ENGINE_H
+
+#include "gem/BoardModel.h"
+#include "gem/Types.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+//匹配引擎：扫描成组、特殊宝石、级联消除与提示
+void match_find(const BoardModel* b, MatchResult* out);									//扫全盘横竖≥3连，共享格合并成组，定特殊宝石；只读
+//完整级联：扫描→消除→特殊宝石扩散→生成→下落补充→再扫描，直到无匹配或50轮；会修改b，每轮写进out->steps，最后填stepCount和totalScore
+void match_resolve_cascade(BoardModel* b, CascadeResult* out);							//多轮消除，每轮结果写进CascadeStep
+int match_find_hint(const BoardModel* b, Pos* outA, Pos* outB);							//找一组可行的相邻交换，找到返回1，否则返回0；只读
+
+#ifdef __cplusplus
+}
+#endif
+#endif

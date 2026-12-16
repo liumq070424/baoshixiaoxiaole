@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.20)
+﻿cmake_minimum_required(VERSION 3.20)
 project(gem_crusher LANGUAGES C CXX)
 
 # 语言标准：核心层 C99，允许成员把自己的 .c 换成 .cpp
@@ -24,7 +24,12 @@ if(NOT GEM_CORE_SOURCES)
     message(FATAL_ERROR "src/core 下没有 .c/.cpp 源文件")
 endif()
 
-add_library(gem_core STATIC ${GEM_CORE_SOURCES})
+file(GLOB GEM_CORE_HEADERS CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/include/gem/*.h"
+)
+
+# 头文件一并列进目标，VS 的“CMake 目标视图”才会把它们归到 gem_core 下
+add_library(gem_core STATIC ${GEM_CORE_SOURCES} ${GEM_CORE_HEADERS} "include/gem/Types.h" "include/gem/MatchEngine.h" "include/gem/GameController.h")
 target_include_directories(gem_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 
 # ---------------------------------------------------------------
