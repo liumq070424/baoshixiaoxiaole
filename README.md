@@ -30,6 +30,8 @@ cmake --build build --config Release
 
 ## 协作流程
 
+> **协作提醒**：请及时在《[角色认领](docs/角色认领.md)》表认领角色；开始修改前先拉取并合并最新 `main`；完成小项后及时提交更新，并在《[项目进度](docs/项目进度.md)》中更新自己模块的进度。
+
 1. 接受仓库邀请后 clone，安装 Git 与 VS Code。
 2. 每人维护自己的长期开发分支（如 `board_dev`、`view_dev`、`controller_dev`），只改自己负责的文件。
 3. 完成后先合并最新 `origin/main`，push 到自己的分支，向 `main` 提 PR（格式见 PR 格式要求文档）。
