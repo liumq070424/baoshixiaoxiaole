@@ -61,3 +61,23 @@ void board_erase(BoardModel* b, Pos p){
     b->grid[p.r][p.c].color = GEM_EMPTY;
     b->grid[p.r][p.c].special = SPECIAL_NONE;
 }
+
+//把棋盘当前全部 64 格的宝石内容复制成一个 BoardState 快照，以值类型返回
+BoardState board_snapshot(const BoardModel* b){
+    BoardState s;
+    for(int i = 0; i < BOARD_ROWS; i++){
+        for(int j = 0; j < BOARD_COLS; j++){
+            s.cells[i][j] = b->grid[i][j];
+        }
+    }
+    return s;
+}
+
+//把一份 BoardState 快照写回棋盘，把棋盘内容还原到快照时的状态
+void board_restore(BoardModel* b, BoardState s){
+    for(int i = 0; i < BOARD_ROWS; i++){
+        for(int j = 0; j < BOARD_COLS; j++){
+            b->grid[i][j] = s.cells[i][j];
+        }
+    }
+}
