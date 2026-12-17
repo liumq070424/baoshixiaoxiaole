@@ -1,12 +1,12 @@
 #include <stddef.h>
 #include "gem/BoardModel.h"
 
-/*B1.1判断给定坐标 (r, c) 是否落在 8×8 棋盘范围内*/
+/*A-B1.1:判断给定坐标 (r, c) 是否落在 8×8 棋盘范围内*/
 int board_in_bounds(int r, int c) {
     return r >= 0 && r < BOARD_ROWS && c >= 0 && c < BOARD_COLS;
 }
 
-/*B1.2按坐标取得指向棋盘单格的指针，供调用方读取该格的颜色和特殊类型*/
+/*A-B1.2:按坐标取得指向棋盘单格的指针，供调用方读取该格的颜色和特殊类型*/
 const Gem* board_at(const BoardModel* b, int r, int c) {
     if (!board_in_bounds(r, c)) {
         return NULL;
@@ -14,7 +14,7 @@ const Gem* board_at(const BoardModel* b, int r, int c) {
     return &b->grid[r][c];
 }
 
-/*B1.3把一个 Gem 整体写入指定格子，用于测试摆盘、生成特殊宝石等场景*/
+/*A-B1.3:把一个 Gem 整体写入指定格子，用于测试摆盘、生成特殊宝石等场景*/
 void board_set(BoardModel* b, Pos p, Gem g){
     if(board_in_bounds(p.r, p.c) == 0){
         return;
@@ -23,7 +23,7 @@ void board_set(BoardModel* b, Pos p, Gem g){
     }
 }
 
-/*B1.4判断两格是否上下左右相邻（四邻接），供点选交换、特殊宝石 BFS 等使用*/
+/*A-B1.4:判断两格是否上下左右相邻（四邻接），供点选交换、特殊宝石 BFS 等使用*/
 static int jueduizhi(int a, int b){
     if(a > b)
     {
@@ -42,7 +42,7 @@ int board_are_adjacent(Pos a, Pos b){
     return 0;
 }
 
-/*B1.5无条件交换棋盘上两格的宝石内容；不判断两格是否相邻、不判断交换后是否合法*/
+/*A-B1.5:无条件交换棋盘上两格的宝石内容；不判断两格是否相邻、不判断交换后是否合法*/
 void board_swap(BoardModel* board, Pos a, Pos b){
     if(board_in_bounds(a.r, a.c) == 0 || board_in_bounds(b.r, b.c) == 0){
         return;
@@ -53,7 +53,7 @@ void board_swap(BoardModel* board, Pos a, Pos b){
     board->grid[b.r][b.c] = s;
 }
 
-/*B1.6把指定格子清空，表示该格被消除，后续由下落补充逻辑处理*/
+/*A-B1.6:把指定格子清空，表示该格被消除，后续由下落补充逻辑处理*/
 void board_erase(BoardModel* b, Pos p){
     if(board_in_bounds(p.r, p.c) == 0){
         return;
@@ -62,7 +62,7 @@ void board_erase(BoardModel* b, Pos p){
     b->grid[p.r][p.c].special = SPECIAL_NONE;
 }
 
-/*B2.1把棋盘当前全部 64 格的宝石内容复制成一个 BoardState 快照，以值类型返回*/
+/*A-B2.1:把棋盘当前全部 64 格的宝石内容复制成一个 BoardState 快照，以值类型返回*/
 BoardState board_snapshot(const BoardModel* b){
     BoardState s;
     for(int i = 0; i < BOARD_ROWS; i++){
@@ -73,7 +73,7 @@ BoardState board_snapshot(const BoardModel* b){
     return s;
 }
 
-/*B2.2把一份 BoardState 快照写回棋盘，把棋盘内容还原到快照时的状态*/
+/*A-B2.2:把一份 BoardState 快照写回棋盘，把棋盘内容还原到快照时的状态*/
 void board_restore(BoardModel* b, BoardState s){
     for(int i = 0; i < BOARD_ROWS; i++){
         for(int j = 0; j < BOARD_COLS; j++){
@@ -82,7 +82,7 @@ void board_restore(BoardModel* b, BoardState s){
     }
 }
 
-/*B3用给定种子初始化棋盘的随机数状态，并按行优先顺序逐格生成一个 8×8、没有初始三连的随机盘面*/
+/*A-B3:用给定种子初始化棋盘的随机数状态，并按行优先顺序逐格生成一个 8×8、没有初始三连的随机盘面*/
 //随机数生成器
 static uint32_t board_next_random(BoardModel* b)
 {
@@ -99,6 +99,7 @@ static uint32_t board_next_color(BoardModel* b)
     /* 除以 65536 就是取高16位对应的整数部分，再对5取模得到 0..4 */
     return (value / 65536u) % 5u;
 }
+//A-B3主函数
 void board_init(BoardModel* b, uint32_t seed)
 {
     int r;
@@ -144,6 +145,81 @@ void board_init(BoardModel* b, uint32_t seed)
             //4. 写入格子
             b->grid[r][c].color = (uint8_t)color;
             b->grid[r][c].special = SPECIAL_NONE;
+        }
+    }
+}
+
+/*A-B4:对棋盘每一列独立执行重力下落，并用 b->rng 在顶部空位补满新宝石，处理完后棋盘不再有 GEM_EMPTY*/
+//顺序表
+typedef struct{
+    Gem data[BOARD_ROWS];
+    int length;
+}SeqList;
+//初始化
+static void initList(SeqList *L)
+{
+    L->length = 0;
+}
+//尾插
+static int appendElem(SeqList *L, Gem e)
+{
+    if(L->length >= BOARD_ROWS)
+    {
+        return 0;
+    }
+    L->data[L->length] = e;
+    L->length++;
+    return 1;
+}
+//头插
+static int insertElem(SeqList *L, Gem e)
+{
+    if(L->length >= BOARD_ROWS)
+    {
+        return 0;
+    }
+    for(int i = L->length; i > 0; i--)
+    {
+        L->data[i] = L->data[i - 1];
+    }
+    L->data[0] = e;
+    L->length++;
+    return 1;
+}
+//A-B4主函数
+void board_apply_gravity_and_refill(BoardModel* b)
+{
+    int emptyCount;         //空位个数
+    int c, r;
+    //遍历每一列
+    for(c = 0; c < BOARD_COLS; c++)
+    {
+        SeqList column;
+        initList(&column);
+        //初始化
+        emptyCount = 0;
+        //将当前列的所有宝石添加到顺序表中,跳过空位,同时记录空位个数
+        for(r = 0; r < BOARD_ROWS; r++)
+        {
+            if(b->grid[r][c].color == GEM_EMPTY)
+            {
+                emptyCount++;
+                continue;
+            }
+            appendElem(&column, b->grid[r][c]);
+        }
+        //新增宝石,补满空位
+        for(r = 0; r < emptyCount; r++)
+        {
+            Gem new;
+            new.color = (uint8_t)board_next_color(b);
+            new.special = SPECIAL_NONE;
+            insertElem(&column, new);
+        }
+        //更新棋盘中的宝石
+        for(r = 0; r < column.length; r++)
+        {
+            b->grid[r][c] = column.data[r];
         }
     }
 }
