@@ -29,7 +29,7 @@ file(GLOB GEM_CORE_HEADERS CONFIGURE_DEPENDS
 )
 
 # 头文件一并列进目标，VS 的“CMake 目标视图”才会把它们归到 gem_core 下
-add_library(gem_core STATIC ${GEM_CORE_SOURCES} ${GEM_CORE_HEADERS} "include/gem/Types.h" "include/gem/MatchEngine.h" "include/gem/GameController.h")
+add_library(gem_core STATIC ${GEM_CORE_SOURCES} ${GEM_CORE_HEADERS} "include/gem/Types.h" "include/gem/MatchEngine.h" "include/gem/GameController.h" "src/core/MatchEngine.c")
 target_include_directories(gem_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 
 # ---------------------------------------------------------------
