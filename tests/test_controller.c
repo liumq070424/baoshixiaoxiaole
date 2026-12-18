@@ -1,0 +1,611 @@
+/* tests/test_controller.c —— 成员D：GameController 单元测试
+   A-D5 基础用例 + B-D3 压力测试；只依赖公开接口，不碰控制器内部字段 */
+#include "gem/GameController.h"
+#include "gem/BoardModel.h"
+#include "gem/MatchEngine.h"
+#include "Test.h"
+#include <string.h>
+
+/* 构造坐标，避免在表达式里写复合字面量（与 test_board.c 的写法一致） */
+static Pos ctrl_pos(int r, int c)
+{
+    Pos p;
+    p.r = r;
+    p.c = c;
+    return p;
+}
+
+/* 用 board_load_dump 给控制器的棋盘摆盘。
+   controller_board 返回只读指针，测试里强转回可写指针：
+   棋盘本体在堆上、不是 const 对象，强转后改写是合法的 */
+static void ctrl_set_board(GameController* c, const char* text)
+{
+    BoardModel* b = (BoardModel*)controller_board(c);
+    TEST_ASSERT(board_load_dump(b, text) == 1);
+}
+
+/* 当前棋盘是否与快照逐格一致 */
+static int ctrl_board_equals(const GameController* c, BoardState s)
+{
+    BoardState cur = board_snapshot(controller_board(c));
+    return memcmp(&cur, &s, sizeof(BoardState)) == 0;
+}
+
+/* 数一数棋盘上有几个空格（GEM_EMPTY） */
+static int ctrl_count_empty(const GameController* c)
+{
+    const BoardModel* b = controller_board(c);
+    int empties = 0;
+    for (int r = 0; r < BOARD_ROWS; r++) {
+        for (int k = 0; k < BOARD_COLS; k++) {
+            const Gem* g = board_at(b, r, k);
+            if (g == NULL || g->color == GEM_EMPTY) {
+                empties++;
+            }
+        }
+    }
+    return empties;
+}
+
+/* 注意 dump 的两位 token 是「颜色位在前、特殊位在后」：00=红色普通，10=绿色普通…… */
+
+/* 斜纹盘面：颜色 = (r+c)%5，全是普通宝石，没有初始三连，也没有任何可行的交换 */
+static const char* kNoMatchBoard =
+    "00 10 20 30 40 00 10 20\n"
+    "10 20 30 40 00 10 20 30\n"
+    "20 30 40 00 10 20 30 40\n"
+    "30 40 00 10 20 30 40 00\n"
+    "40 00 10 20 30 40 00 10\n"
+    "00 10 20 30 40 00 10 20\n"
+    "10 20 30 40 00 10 20 30\n"
+    "20 30 40 00 10 20 30 40\n";
+
+/* 交叉盘面：交换 (2,2) 和 (2,1) 后，(2,2) 处形成「横 3 + 竖 3」的 L 形交叉（共 5 格） */
+static const char* kCrossBoard =
+    "10 20 30 40 00 10 20 30\n"
+    "20 30 40 00 10 20 30 40\n"
+    "20 00 10 00 00 30 40 10\n"
+    "40 00 00 20 30 40 00 10\n"
+    "00 10 00 30 40 00 10 20\n"
+    "10 20 30 40 00 10 20 30\n"
+    "20 30 40 00 10 20 30 40\n"
+    "30 40 00 10 20 30 40 00\n";
+
+/* 左上角盘面：交换 (0,0) 和 (1,0) 后，第一行 (0,0)-(0,2) 形成三连 */
+static const char* kCornerBoard =
+    "10 00 00 40 00 10 20 30\n"
+    "00 30 40 00 10 20 30 40\n"
+    "30 40 00 10 20 30 40 00\n"
+    "40 00 10 20 30 40 00 10\n"
+    "00 10 20 30 40 00 10 20\n"
+    "10 20 30 40 00 10 20 30\n"
+    "20 30 40 00 10 20 30 40\n"
+    "30 40 00 10 20 30 40 00\n";
+
+/* 右下边盘面：交换 (6,7) 和 (7,7) 后，最后一行 (7,5)-(7,7) 形成三连 */
+static const char* kEdgeBoard =
+    "10 20 30 40 00 10 20 30\n"
+    "20 30 40 00 10 20 30 40\n"
+    "30 40 00 10 20 30 40 00\n"
+    "40 00 10 20 30 40 00 10\n"
+    "00 10 20 30 40 00 10 20\n"
+    "10 20 30 40 00 10 20 30\n"
+    "20 30 40 00 10 20 30 00\n"
+    "30 40 00 10 20 00 00 10\n";
+
+/* ===== A-D5 用例 1：无效交换后棋盘、分数、步数完全不变 ===== */
+static void test_invalid_swap(void)
+{
+    LevelConfig level = { "测试关", 1000, 10, 7u };
+    GameController* c = controller_create(&level, 1);
+    BoardState before;
+    HudState h0, h1;
+    Pos a, b;
+
+    TEST_ASSERT(c != NULL);
+    if (c == NULL) {
+        return;
+    }
+
+    ctrl_set_board(c, kNoMatchBoard);
+    before = board_snapshot(controller_board(c));
+    h0 = controller_hud(c);
+    a = ctrl_pos(0, 0);
+    b = ctrl_pos(0, 1);
+
+    TEST_ASSERT_EQ(0, controller_try_swap(c, a, b));
+
+    h1 = controller_hud(c);
+    TEST_ASSERT(ctrl_board_equals(c, before));              /* 棋盘逐格不变 */
+    TEST_ASSERT_EQ(h0.score, h1.score);                     /* 分数不变 */
+    TEST_ASSERT_EQ(h0.movesLeft, h1.movesLeft);             /* 步数不变 */
+    TEST_ASSERT_EQ(PHASE_IDLE, h1.phase);                   /* 阶段仍为空闲 */
+    TEST_ASSERT_EQ(TURN_INVALID_SWAP, controller_last_report(c)->kind);
+
+    controller_destroy(c);
+}
+
+/* ===== A-D5 用例 2：交叉匹配只计一次分 ===== */
+static void test_cross_match_counted_once(void)
+{
+    LevelConfig level = { "交叉", 1000000, 50, 7u };
+    GameController* c = controller_create(&level, 1);
+    const TurnReport* rep;
+
+    TEST_ASSERT(c != NULL);
+    if (c == NULL) {
+        return;
+    }
+
+    ctrl_set_board(c, kCrossBoard);
+    TEST_ASSERT_EQ(1, controller_try_swap(c, ctrl_pos(2, 2), ctrl_pos(2, 1)));
+    rep = controller_last_report(c);
+    TEST_ASSERT_EQ(TURN_DONE, rep->kind);
+    TEST_ASSERT(rep->stepCount >= 1);
+    /* L 形交叉共 5 格并成 1 组：共享的拐角只算一次；生成炸弹的格保留，清除 4 格 */
+    TEST_ASSERT_EQ(4, rep->steps[0].clearedCount);
+    TEST_ASSERT_EQ(1, rep->steps[0].spawnCount);
+    TEST_ASSERT_EQ(90, rep->steps[0].score);   /* 4×10×1 + 50×1 */
+    TEST_ASSERT_EQ(1, rep->steps[0].combo);
+
+    controller_destroy(c);
+}
+
+/* ===== A-D5 用例 3：连续级联后没有空格，总分等于各轮 score 之和 ===== */
+static void test_cascade_no_empty_and_total(void)
+{
+    uint32_t seed;
+    int found = 0;
+
+    /* 从固定种子里挑一局能出多轮级联的（不依赖运气，循环本身是确定的） */
+    for (seed = 1; seed <= 200 && !found; seed++) {
+        LevelConfig level = { "级联", 1000000, 50, seed };
+        GameController* c = controller_create(&level, 1);
+        Pos a, b;
+
+        if (c == NULL) {
+            continue;
+        }
+        if (controller_hint(c, &a, &b)) {
+            if (controller_try_swap(c, a, b) == 1) {
+                const TurnReport* rep = controller_last_report(c);
+                if (rep->stepCount >= 2) {
+                    int i, sum = 0;
+                    for (i = 0; i < rep->stepCount; i++) {
+                        TEST_ASSERT_EQ(i + 1, rep->steps[i].round);
+                        sum += rep->steps[i].score;
+                    }
+                    TEST_ASSERT_EQ(sum, rep->gained);
+                    TEST_ASSERT_EQ(sum, controller_hud(c).score);
+                    TEST_ASSERT_EQ(0, ctrl_count_empty(c));
+                    found = 1;
+                }
+            }
+        }
+        controller_destroy(c);
+    }
+    TEST_ASSERT(found == 1);
+}
+
+/* ===== A-D5 用例 4：四角和边格交换不越界 ===== */
+static void test_boundary_swaps(void)
+{
+    LevelConfig level = { "边界", 1000000, 50, 7u };
+    GameController* c;
+    BoardState before;
+    HudState h0;
+    static const int kPairs[][4] = {
+        {0, 0, 0, 1}, {0, 0, 1, 0}, {0, 7, 0, 6}, {0, 7, 1, 7},
+        {7, 0, 7, 1}, {7, 0, 6, 0}, {7, 7, 7, 6}, {7, 7, 6, 7},
+        {0, 3, 1, 3}, {7, 3, 6, 3}, {3, 0, 3, 1}, {3, 7, 3, 6}
+    };
+    int i;
+
+    /* 1) 无解盘面上试遍四角、四边的相邻交换：全部返回 0，状态不变 */
+    c = controller_create(&level, 1);
+    TEST_ASSERT(c != NULL);
+    if (c == NULL) {
+        return;
+    }
+    ctrl_set_board(c, kNoMatchBoard);
+    before = board_snapshot(controller_board(c));
+    h0 = controller_hud(c);
+    for (i = 0; i < 12; i++) {
+        TEST_ASSERT_EQ(0, controller_try_swap(c,
+            ctrl_pos(kPairs[i][0], kPairs[i][1]),
+            ctrl_pos(kPairs[i][2], kPairs[i][3])));
+    }
+    TEST_ASSERT(ctrl_board_equals(c, before));
+    TEST_ASSERT_EQ(h0.score, controller_hud(c).score);
+    TEST_ASSERT_EQ(h0.movesLeft, controller_hud(c).movesLeft);
+    TEST_ASSERT_EQ(PHASE_IDLE, controller_hud(c).phase);
+    controller_destroy(c);
+
+    /* 2) 越界坐标：直接返回 0，不崩、状态不变 */
+    c = controller_create(&level, 1);
+    ctrl_set_board(c, kCornerBoard);
+    before = board_snapshot(controller_board(c));
+    TEST_ASSERT_EQ(0, controller_try_swap(c, ctrl_pos(-1, 0), ctrl_pos(0, 0)));
+    TEST_ASSERT_EQ(0, controller_try_swap(c, ctrl_pos(7, 7), ctrl_pos(8, 7)));
+    TEST_ASSERT_EQ(0, controller_try_swap(c, ctrl_pos(0, 8), ctrl_pos(0, 7)));
+    TEST_ASSERT(ctrl_board_equals(c, before));
+    TEST_ASSERT_EQ(PHASE_IDLE, controller_hud(c).phase);
+    controller_destroy(c);
+
+    /* 3) 左上角合法交换：(0,0)-(1,0) → 第一行三连 */
+    c = controller_create(&level, 1);
+    ctrl_set_board(c, kCornerBoard);
+    TEST_ASSERT_EQ(1, controller_try_swap(c, ctrl_pos(0, 0), ctrl_pos(1, 0)));
+    {
+        const TurnReport* rep = controller_last_report(c);
+        TEST_ASSERT_EQ(TURN_DONE, rep->kind);
+        TEST_ASSERT_EQ(3, rep->steps[0].clearedCount);
+        TEST_ASSERT_EQ(30, rep->steps[0].score);
+        TEST_ASSERT_EQ(PHASE_ANIMATING, controller_hud(c).phase);
+    }
+    controller_destroy(c);
+
+    /* 4) 右下边角合法交换：(6,7)-(7,7) → 最后一行三连 */
+    c = controller_create(&level, 1);
+    ctrl_set_board(c, kEdgeBoard);
+    TEST_ASSERT_EQ(1, controller_try_swap(c, ctrl_pos(6, 7), ctrl_pos(7, 7)));
+    {
+        const TurnReport* rep = controller_last_report(c);
+        TEST_ASSERT_EQ(TURN_DONE, rep->kind);
+        TEST_ASSERT_EQ(3, rep->steps[0].clearedCount);
+        TEST_ASSERT_EQ(30, rep->steps[0].score);
+        TEST_ASSERT_EQ(PHASE_ANIMATING, controller_hud(c).phase);
+    }
+    controller_destroy(c);
+}
+
+/* ===== A-D5 用例 5：撤销恢复棋盘、分数、步数 ===== */
+static void test_undo_restores(void)
+{
+    LevelConfig level = { "撤销", 1000000, 10, 7u };
+    GameController* c = controller_create(&level, 1);
+    BoardState before;
+    HudState h0, h1, h2;
+
+    TEST_ASSERT(c != NULL);
+    if (c == NULL) {
+        return;
+    }
+
+    ctrl_set_board(c, kCornerBoard);
+    before = board_snapshot(controller_board(c));
+    h0 = controller_hud(c);
+
+    TEST_ASSERT_EQ(1, controller_try_swap(c, ctrl_pos(0, 0), ctrl_pos(1, 0)));
+    TEST_ASSERT_EQ(PHASE_ANIMATING, controller_hud(c).phase);
+
+    /* 动画中的撤销应被忽略 */
+    controller_undo(c);
+    TEST_ASSERT_EQ(PHASE_ANIMATING, controller_hud(c).phase);
+    TEST_ASSERT_EQ(h0.movesLeft - 1, controller_hud(c).movesLeft);
+
+    controller_finish_animation(c);
+    h1 = controller_hud(c);
+    TEST_ASSERT_EQ(PHASE_IDLE, h1.phase);
+    TEST_ASSERT_EQ(h0.movesLeft - 1, h1.movesLeft);
+    TEST_ASSERT(h1.score > h0.score);
+
+    /* 撤销：棋盘、分数、步数回到交换前 */
+    controller_undo(c);
+    h2 = controller_hud(c);
+    TEST_ASSERT(ctrl_board_equals(c, before));
+    TEST_ASSERT_EQ(h0.score, h2.score);
+    TEST_ASSERT_EQ(h0.movesLeft, h2.movesLeft);
+    TEST_ASSERT_EQ(PHASE_IDLE, h2.phase);
+    TEST_ASSERT_EQ(TURN_NONE, controller_last_report(c)->kind);
+
+    /* 栈空再撤销：无副作用 */
+    controller_undo(c);
+    TEST_ASSERT(ctrl_board_equals(c, before));
+    TEST_ASSERT_EQ(h0.score, controller_hud(c).score);
+    TEST_ASSERT_EQ(h0.movesLeft, controller_hud(c).movesLeft);
+
+    controller_destroy(c);
+}
+
+/* ===== A-D5 用例 6：过关 / 失败判定 ===== */
+static void test_level_clear_and_game_over(void)
+{
+    LevelConfig level;
+    GameController* c;
+
+    /* 过关：目标分很小，一次合法交换就能达到 */
+    level.name = "过关"; level.targetScore = 10; level.moves = 5; level.seed = 7u;
+    c = controller_create(&level, 1);
+    ctrl_set_board(c, kCornerBoard);
+    TEST_ASSERT_EQ(1, controller_try_swap(c, ctrl_pos(0, 0), ctrl_pos(1, 0)));
+    controller_finish_animation(c);
+    TEST_ASSERT_EQ(PHASE_LEVEL_CLEAR, controller_hud(c).phase);
+    TEST_ASSERT_EQ(TURN_NONE, controller_last_report(c)->kind);
+    controller_destroy(c);
+
+    /* 失败：目标分极大、只有 1 步，用完后未达标 */
+    level.name = "失败"; level.targetScore = 1000000; level.moves = 1; level.seed = 7u;
+    c = controller_create(&level, 1);
+    ctrl_set_board(c, kCornerBoard);
+    TEST_ASSERT_EQ(1, controller_try_swap(c, ctrl_pos(0, 0), ctrl_pos(1, 0)));
+    controller_finish_animation(c);
+    TEST_ASSERT_EQ(PHASE_GAME_OVER, controller_hud(c).phase);
+    controller_destroy(c);
+
+    /* 临界：目标 10 分、1 步同一步达成——过关优先于失败 */
+    level.name = "临界"; level.targetScore = 10; level.moves = 1; level.seed = 7u;
+    c = controller_create(&level, 1);
+    ctrl_set_board(c, kCornerBoard);
+    TEST_ASSERT_EQ(1, controller_try_swap(c, ctrl_pos(0, 0), ctrl_pos(1, 0)));
+    controller_finish_animation(c);
+    TEST_ASSERT_EQ(0, controller_hud(c).movesLeft);
+    TEST_ASSERT_EQ(PHASE_LEVEL_CLEAR, controller_hud(c).phase);
+    controller_destroy(c);
+}
+
+/* ===== A-D5 用例 7：关卡推进（next_level 仅在 LEVEL_CLEAR 生效） ===== */
+static void test_next_level(void)
+{
+    LevelConfig levels[2] = {
+        { "第一关", 10, 5, 7u },
+        { "第二关", 10, 3, 9u }
+    };
+    GameController* c = controller_create(levels, 2);
+
+    TEST_ASSERT(c != NULL);
+    if (c == NULL) {
+        return;
+    }
+
+    /* 非过关阶段：next_level 无效 */
+    controller_next_level(c);
+    TEST_ASSERT_EQ(0, controller_hud(c).level);
+
+    /* 过关 → next_level 进入第二关，分数、步数复位 */
+    ctrl_set_board(c, kCornerBoard);
+    TEST_ASSERT_EQ(1, controller_try_swap(c, ctrl_pos(0, 0), ctrl_pos(1, 0)));
+    controller_finish_animation(c);
+    TEST_ASSERT_EQ(PHASE_LEVEL_CLEAR, controller_hud(c).phase);
+
+    controller_next_level(c);
+    TEST_ASSERT_EQ(1, controller_hud(c).level);
+    TEST_ASSERT_EQ(0, controller_hud(c).score);
+    TEST_ASSERT_EQ(3, controller_hud(c).movesLeft);
+    TEST_ASSERT_EQ(10, controller_hud(c).target);
+    TEST_ASSERT_EQ(PHASE_IDLE, controller_hud(c).phase);
+    TEST_ASSERT_EQ(TURN_NONE, controller_last_report(c)->kind);
+
+    /* 换关后撤销栈已清空：撤销不起作用 */
+    controller_undo(c);
+    TEST_ASSERT_EQ(1, controller_hud(c).level);
+    TEST_ASSERT_EQ(0, controller_hud(c).score);
+    TEST_ASSERT_EQ(3, controller_hud(c).movesLeft);
+
+    /* 最后一关过关后再 next_level 无效，停在第 2 关 */
+    ctrl_set_board(c, kCornerBoard);
+    TEST_ASSERT_EQ(1, controller_try_swap(c, ctrl_pos(0, 0), ctrl_pos(1, 0)));
+    controller_finish_animation(c);
+    TEST_ASSERT_EQ(PHASE_LEVEL_CLEAR, controller_hud(c).phase);
+    controller_next_level(c);
+    TEST_ASSERT_EQ(1, controller_hud(c).level);
+    TEST_ASSERT_EQ(PHASE_LEVEL_CLEAR, controller_hud(c).phase);
+
+    controller_destroy(c);
+}
+
+/* ===== A-D5 用例 8：提示接口 ===== */
+static void test_hint(void)
+{
+    LevelConfig level = { "提示", 1000000, 50, 7u };
+    GameController* c = controller_create(&level, 1);
+    Pos a, b;
+    BoardState before;
+
+    TEST_ASSERT(c != NULL);
+    if (c == NULL) {
+        return;
+    }
+
+    /* 无解盘面：返回 0，且只读不动棋盘 */
+    ctrl_set_board(c, kNoMatchBoard);
+    before = board_snapshot(controller_board(c));
+    TEST_ASSERT_EQ(0, controller_hint(c, &a, &b));
+    TEST_ASSERT(ctrl_board_equals(c, before));
+
+    /* 有解盘面：返回 1，a、b 相邻，且只读不动棋盘 */
+    ctrl_set_board(c, kCornerBoard);
+    before = board_snapshot(controller_board(c));
+    TEST_ASSERT_EQ(1, controller_hint(c, &a, &b));
+    TEST_ASSERT(board_are_adjacent(a, b));
+    TEST_ASSERT(ctrl_board_equals(c, before));
+
+    controller_destroy(c);
+}
+
+/* ===== A-D2 验收：三关数值、重开同 seed 盘面一致 ===== */
+static void test_config_accessors_and_restart(void)
+{
+    LevelConfig levels[3] = {
+        { "第1关", 800, 15, 20261201u },
+        { "第2关", 1500, 20, 20261202u },
+        { "第3关", 2500, 25, 20261203u }
+    };
+    LevelConfig big = { "重开关", 1000000, 15, 20261201u };
+    GameController* c = controller_create(levels, 3);
+    BoardState initial;
+    HudState h;
+
+    TEST_ASSERT(c != NULL);
+    if (c == NULL) {
+        return;
+    }
+
+    h = controller_hud(c);
+    TEST_ASSERT_EQ(0, h.level);
+    TEST_ASSERT_EQ(800, h.target);
+    TEST_ASSERT_EQ(15, h.movesLeft);
+    TEST_ASSERT_EQ(PHASE_IDLE, h.phase);
+    TEST_ASSERT_EQ(-1, h.selected.r);
+    TEST_ASSERT_EQ(-1, h.selected.c);
+    controller_destroy(c);
+
+    /* 重开：同 seed 盘面一致，分数/步数/报告复位 */
+    c = controller_create(&big, 1);
+    initial = board_snapshot(controller_board(c));
+    ctrl_set_board(c, kCornerBoard);
+    TEST_ASSERT_EQ(1, controller_try_swap(c, ctrl_pos(0, 0), ctrl_pos(1, 0)));
+    controller_finish_animation(c);
+    controller_restart_level(c);
+    h = controller_hud(c);
+    TEST_ASSERT_EQ(0, h.score);
+    TEST_ASSERT_EQ(15, h.movesLeft);
+    TEST_ASSERT_EQ(PHASE_IDLE, h.phase);
+    TEST_ASSERT_EQ(TURN_NONE, controller_last_report(c)->kind);
+    TEST_ASSERT(ctrl_board_equals(c, initial));
+    controller_destroy(c);
+}
+
+/* ===== A-D3 验收：select_cell 的 5 条规则 ===== */
+static void test_select_cell_rules(void)
+{
+    LevelConfig level = { "选格", 1000000, 50, 7u };
+    GameController* c = controller_create(&level, 1);
+    BoardState before;
+    HudState h;
+
+    TEST_ASSERT(c != NULL);
+    if (c == NULL) {
+        return;
+    }
+
+    ctrl_set_board(c, kNoMatchBoard);
+    before = board_snapshot(controller_board(c));
+
+    /* 规则1：无选中时点盘内格 → 选中该格 */
+    controller_select_cell(c, ctrl_pos(1, 2));
+    h = controller_hud(c);
+    TEST_ASSERT_EQ(1, h.selected.r);
+    TEST_ASSERT_EQ(2, h.selected.c);
+
+    /* 规则2：点同一格 → 取消选中 */
+    controller_select_cell(c, ctrl_pos(1, 2));
+    h = controller_hud(c);
+    TEST_ASSERT_EQ(-1, h.selected.r);
+    TEST_ASSERT_EQ(-1, h.selected.c);
+
+    /* 规则4：点不相邻的另一格 → 改选它 */
+    controller_select_cell(c, ctrl_pos(1, 2));
+    controller_select_cell(c, ctrl_pos(4, 5));
+    h = controller_hud(c);
+    TEST_ASSERT_EQ(4, h.selected.r);
+    TEST_ASSERT_EQ(5, h.selected.c);
+
+    /* 规则5：越界格 → 忽略，状态不变 */
+    controller_select_cell(c, ctrl_pos(-1, 0));
+    controller_select_cell(c, ctrl_pos(8, 8));
+    h = controller_hud(c);
+    TEST_ASSERT_EQ(4, h.selected.r);
+    TEST_ASSERT_EQ(5, h.selected.c);
+
+    /* 规则3：点相邻格 → 尝试交换，之后清空选中（此盘非法交换，盘面不变） */
+    controller_select_cell(c, ctrl_pos(4, 6));
+    h = controller_hud(c);
+    TEST_ASSERT_EQ(-1, h.selected.r);
+    TEST_ASSERT_EQ(-1, h.selected.c);
+    TEST_ASSERT_EQ(PHASE_IDLE, h.phase);
+    TEST_ASSERT_EQ(0, h.score);
+    TEST_ASSERT_EQ(50, h.movesLeft);
+    TEST_ASSERT_EQ(TURN_INVALID_SWAP, controller_last_report(c)->kind);
+    TEST_ASSERT(ctrl_board_equals(c, before));
+
+    controller_destroy(c);
+}
+
+/* ===== B-D3：固定种子随机走 100 步压力测试 =====
+   用测试自己的 LCG 选开局种子（局部变量，不碰棋盘 rng）；每步用 match_find_hint
+   找合法交换 → try_swap → finish_animation，直到过关/失败或走满 100 步。
+   断言：不崩、分数非负、棋盘无空格、步数只减 1、总分 = 各轮之和；
+   失败时打印 seed/步数/交换坐标，方便最小复现。 */
+static void test_stress_random_walk(void)
+{
+    uint32_t rng = 20261219u;   /* 测试自己的随机种子 */
+    int round;
+
+    for (round = 0; round < 5; round++) {   /* 换 5 个开局盘面各走最多 100 步 */
+        uint32_t seed;
+        LevelConfig lv;
+        GameController* c;
+        int step;
+
+        rng = rng * 1664525u + 1013904223u;
+        seed = (rng >> 8) + 1u;
+
+        lv.name = "压力测试";
+        lv.targetScore = 1000000;   /* 目标很大：100 步内基本不会过关 */
+        lv.moves = 100;
+        lv.seed = seed;
+        c = controller_create(&lv, 1);
+        TEST_ASSERT(c != NULL);
+        if (c == NULL) {
+            return;
+        }
+
+        for (step = 1; step <= 100; step++) {
+            Pos a, b;
+            HudState h0 = controller_hud(c);
+            const TurnReport* rep;
+            int sum = 0, ok = 1, i;
+
+            if (h0.phase != PHASE_IDLE) {   /* 已经过关/失败，提前结束这一盘 */
+                break;
+            }
+            if (!match_find_hint(controller_board(c), &a, &b)) {
+                break;   /* 没有可行交换：这一盘提前结束 */
+            }
+            if (controller_try_swap(c, a, b) != 1) {
+                printf("  复现: seed=%u 第 %d 步 hint=(%d,%d)-(%d,%d)\n",
+                       seed, step, a.r, a.c, b.r, b.c);
+                TEST_ASSERT(0);
+                break;
+            }
+
+            rep = controller_last_report(c);
+            if (rep->kind != TURN_DONE) ok = 0;
+            if (rep->stepCount < 1 || rep->stepCount > MAX_ROUNDS) ok = 0;
+            for (i = 0; i < rep->stepCount; i++) {
+                sum += rep->steps[i].score;
+            }
+            if (sum != rep->gained) ok = 0;
+            if (ctrl_count_empty(c) != 0) ok = 0;   /* 级联结束后盘面没有空格 */
+            {
+                HudState h1 = controller_hud(c);
+                if (h1.score < 0 || h1.score < h0.score) ok = 0;   /* 分数非负且不降 */
+                if (h1.movesLeft != h0.movesLeft - 1) ok = 0;      /* 步数只减 1 */
+            }
+            if (!ok) {
+                printf("  复现: seed=%u 第 %d 步 hint=(%d,%d)-(%d,%d)\n",
+                       seed, step, a.r, a.c, b.r, b.c);
+            }
+            TEST_ASSERT(ok == 1);
+
+            controller_finish_animation(c);
+        }
+        controller_destroy(c);
+    }
+}
+
+void run_controller_tests(void)
+{
+    test_invalid_swap();
+    test_cross_match_counted_once();
+    test_cascade_no_empty_and_total();
+    test_boundary_swaps();
+    test_undo_restores();
+    test_level_clear_and_game_over();
+    test_next_level();
+    test_hint();
+    test_config_accessors_and_restart();
+    test_select_cell_rules();
+    test_stress_random_walk();
+}
