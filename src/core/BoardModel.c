@@ -223,3 +223,102 @@ void board_apply_gravity_and_refill(BoardModel* b)
         }
     }
 }
+
+/*A-B5.1:把盘面的 64 格导出为 8 行稳定文本*/
+void board_dump(const BoardModel* b, char* out, int outSize)
+{
+    //边界检查
+    if(out == NULL || outSize <= 0)
+    {
+        return;
+    }
+
+    for(int r = 0; r < BOARD_ROWS; r++)
+    {
+        for (int c = 0; c < BOARD_COLS; c++)
+        {
+            //生成token
+            char colorChar = '0' + b->grid[r][c].color;
+            char specialChar = '0' + b->grid[r][c].special;
+
+            // 将字符写入输出缓冲区
+            int index = (r * (BOARD_COLS * 3)) + (c * 3);  //每个格子占3个字符
+            if (index + 2 < outSize) {
+                out[index] = colorChar;
+                out[index + 1] = specialChar;
+
+                if (c < BOARD_COLS - 1) {
+                    out[index + 2] = ' ';   //分隔
+                }else{
+                    out[index + 2] = '\n';  //换行
+                }
+            }
+        }
+    }
+
+    if(BOARD_ROWS * (BOARD_COLS * 3) < outSize) {
+        out[BOARD_ROWS * (BOARD_COLS * 3)] = '\0';
+    }else{
+        out[outSize - 1] = '\0';
+    }
+}
+
+/*A-B5.2:严格校验 8 行 × 8 token 的文本；全部合法时把 64 格写回 b->grid 并返回 1，否则返回 0 且保持棋盘不变*/
+int board_load_dump(BoardModel* b, const char* text)
+{
+    if(text == NULL || text[0] == '\0')
+    {
+        return 0;
+    }
+
+    int index = 0;  //表示是棋盘中的第几个
+    const char *p = text;
+    Gem t[BOARD_ROWS][BOARD_COLS];  //临时棋盘
+    for(index = 0; index < BOARD_ROWS * BOARD_COLS; index++)
+    {
+
+        //读取颜色和特殊类型字符
+        char colorChar = p[index * 3];
+        char specialChar = p[index * 3 + 1];
+
+        //检查颜色和特殊类型是否合法
+        if(colorChar < '0' || colorChar > '5' || specialChar < '0' || specialChar > '4')
+        {
+            return 0;
+        }
+
+        //将字符转换为整数并写入临时棋盘
+        t[index / BOARD_COLS][index % BOARD_COLS].color = (uint8_t)(colorChar - '0');
+        t[index / BOARD_COLS][index % BOARD_COLS].special = (uint8_t)(specialChar - '0');
+
+        //检查分隔符或换行符
+        if(index % BOARD_COLS < BOARD_COLS - 1)
+        {
+            if(p[index * 3 + 2] != ' ')
+            {
+                return 0;
+            }
+        }else if(index % BOARD_COLS == BOARD_COLS - 1){
+            if(p[index * 3 + 2] != '\n')
+            {
+                return 0;
+            }
+        }
+    }
+
+    if(p[index * 3] != '\0')
+    {
+        return 0;
+    }
+
+    // 将临时棋盘的内容复制到实际棋盘
+    for(int r = 0; r < BOARD_ROWS; r++)
+    {
+        for(int c = 0; c < BOARD_COLS; c++)
+        {
+            b->grid[r][c] = t[r][c];
+        }
+    }
+
+    return 1;
+}
