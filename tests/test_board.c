@@ -285,7 +285,7 @@ static void test_board_dump_roundtrip(void)
     //同一盘面再次 dump，文本应完全一致
     board_dump(&b, text2, (int)sizeof(text2));
     TEST_ASSERT(strcmp(text, text2) == 0);
-    TEST_ASSERT(strlen(text) == 192);
+    TEST_ASSERT((int)strlen(text) == 192);
 
     //含特殊宝石和空格的盘面也能往返
     TEST_ASSERT(board_load_dump(&b,
