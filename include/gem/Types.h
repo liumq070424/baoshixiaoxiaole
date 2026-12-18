@@ -68,7 +68,7 @@ typedef struct {
     BoardState before;		//本轮消除前
     BoardState after;		//本轮下落补充后
     int score;				//本轮得分
-    int combo;				//本轮倍率 min(round, 5)
+    int combo;				//本轮倍率，见 docs/拓展功能/02-积分.md
 } CascadeStep;
 
 typedef struct {
