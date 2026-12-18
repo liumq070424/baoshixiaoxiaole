@@ -238,8 +238,9 @@ void board_dump(const BoardModel* b, char* out, int outSize)
         for (int c = 0; c < BOARD_COLS; c++)
         {
             //生成token
-            char colorChar = '0' + b->grid[r][c].color;
-            char specialChar = '0' + b->grid[r][c].special;
+            //先按 int 算再显式转回 char，避免 MSVC 报 C4244 截断警告
+            char colorChar = (char)('0' + b->grid[r][c].color);
+            char specialChar = (char)('0' + b->grid[r][c].special);
 
             // 将字符写入输出缓冲区
             int index = (r * (BOARD_COLS * 3)) + (c * 3);  //每个格子占3个字符
