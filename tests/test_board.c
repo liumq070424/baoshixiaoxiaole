@@ -346,6 +346,115 @@ static void test_board_init_no_three(void)
     }
 }
 
+/*B-B1:board_load_dump 异常文本用例：一律返回 0 且不修改棋盘*/
+static void test_board_load_invalid(void)
+{
+    BoardModel b;
+    BoardModel before;
+    int i;
+
+#define VALID_ROW "00 11 22 33 44 00 11 22\n"
+
+    const char* invalid[] = {
+        //空串
+        "",
+        //只有一行，缺 7 行
+        VALID_ROW,
+        //只有 7 行，缺最后一行
+        VALID_ROW VALID_ROW VALID_ROW VALID_ROW
+        VALID_ROW VALID_ROW VALID_ROW,
+        //多一行（共 9 行）
+        VALID_ROW VALID_ROW VALID_ROW VALID_ROW
+        VALID_ROW VALID_ROW VALID_ROW VALID_ROW
+        VALID_ROW,
+        //8 行之后还有多余空行
+        VALID_ROW VALID_ROW VALID_ROW VALID_ROW
+        VALID_ROW VALID_ROW VALID_ROW VALID_ROW
+        "\n",
+        //8 行之后还有多余字符
+        VALID_ROW VALID_ROW VALID_ROW VALID_ROW
+        VALID_ROW VALID_ROW VALID_ROW VALID_ROW
+        "x",
+        //第 1 行少一个 token
+        "00 11 22 33 44 00 11\n"
+        VALID_ROW VALID_ROW VALID_ROW VALID_ROW
+        VALID_ROW VALID_ROW VALID_ROW,
+        //第 1 行多一个 token（超长行）
+        "00 11 22 33 44 00 11 22 00\n"
+        VALID_ROW VALID_ROW VALID_ROW VALID_ROW
+        VALID_ROW VALID_ROW VALID_ROW,
+        //token 之间两个空格
+        "00  11 22 33 44 00 11 22\n"
+        VALID_ROW VALID_ROW VALID_ROW VALID_ROW
+        VALID_ROW VALID_ROW VALID_ROW,
+        //行首多一个空格
+        " 00 11 22 33 44 00 11 22\n"
+        VALID_ROW VALID_ROW VALID_ROW VALID_ROW
+        VALID_ROW VALID_ROW VALID_ROW,
+        //行末多一个空格
+        "00 11 22 33 44 00 11 22 \n"
+        VALID_ROW VALID_ROW VALID_ROW VALID_ROW
+        VALID_ROW VALID_ROW VALID_ROW,
+        //token 只有一位
+        "0 11 22 33 44 00 11 22\n"
+        VALID_ROW VALID_ROW VALID_ROW VALID_ROW
+        VALID_ROW VALID_ROW VALID_ROW,
+        //颜色位越界：6、9
+        "60 11 22 33 44 00 11 22\n"
+        VALID_ROW VALID_ROW VALID_ROW VALID_ROW
+        VALID_ROW VALID_ROW VALID_ROW,
+        "90 11 22 33 44 00 11 22\n"
+        VALID_ROW VALID_ROW VALID_ROW VALID_ROW
+        VALID_ROW VALID_ROW VALID_ROW,
+        //特殊类型位越界：5、9
+        "05 11 22 33 44 00 11 22\n"
+        VALID_ROW VALID_ROW VALID_ROW VALID_ROW
+        VALID_ROW VALID_ROW VALID_ROW,
+        "19 11 22 33 44 00 11 22\n"
+        VALID_ROW VALID_ROW VALID_ROW VALID_ROW
+        VALID_ROW VALID_ROW VALID_ROW,
+        //非数字字符
+        "0a 11 22 33 44 00 11 22\n"
+        VALID_ROW VALID_ROW VALID_ROW VALID_ROW
+        VALID_ROW VALID_ROW VALID_ROW,
+        "GG 11 22 33 44 00 11 22\n"
+        VALID_ROW VALID_ROW VALID_ROW VALID_ROW
+        VALID_ROW VALID_ROW VALID_ROW,
+        //用制表符代替空格
+        "00\t11 22 33 44 00 11 22\n"
+        VALID_ROW VALID_ROW VALID_ROW VALID_ROW
+        VALID_ROW VALID_ROW VALID_ROW,
+        //整盘挤在一行里，没有任何换行
+        "00 11 22 33 44 00 11 22 00 11 22 33 44 00 11 22 "
+        "00 11 22 33 44 00 11 22 00 11 22 33 44 00 11 22 "
+        "00 11 22 33 44 00 11 22 00 11 22 33 44 00 11 22 "
+        "00 11 22 33 44 00 11 22 00 11 22 33 44 00 11 22 "
+        "00 11 22 33 44 00 11 22 00 11 22 33 44 00 11 22 "
+        "00 11 22 33 44 00 11 22 00 11 22 33 44 00 11 22 "
+        "00 11 22 33 44 00 11 22 00 11 22 33 44 00 11 22 "
+        "00 11 22 33 44 00 11 22 00 11 22 33 44 00 11 22 "
+    };
+
+#undef VALID_ROW
+
+    for(i = 0; i < (int)(sizeof(invalid) / sizeof(invalid[0])); i++)
+    {
+        board_init(&b, 2026u);
+        before = b;
+
+        //非法文本必须返回 0
+        TEST_ASSERT(board_load_dump(&b, invalid[i]) == 0);
+
+        //失败后棋盘内容保持不变
+        TEST_ASSERT(board_same_cells(&b, &before) == 1);
+    }
+
+    //空指针也要安全返回 0 且不改棋盘
+    before = b;
+    TEST_ASSERT(board_load_dump(&b, NULL) == 0);
+    TEST_ASSERT(board_same_cells(&b, &before) == 1);
+}
+
 /*A-B6:棋盘模块全部测试入口*/
 void run_board_tests(void)
 {
@@ -355,4 +464,5 @@ void run_board_tests(void)
     test_board_dump_roundtrip();
     test_board_seed_reproducible();
     test_board_init_no_three();
+    test_board_load_invalid();
 }
