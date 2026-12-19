@@ -25,6 +25,7 @@ const BoardModel* controller_board(const GameController* c);					//取只读棋�
 HudState controller_hud(const GameController* c);								//取HUD状态
 //返回的指针一直有效到下一次controller_写操作为止
 const TurnReport* controller_last_report(const GameController* c);				//取最近一次操作报告
+int controller_stars(const GameController* c);									//拓展功能：结算星级（1/2/3），只读
 
 #ifdef __cplusplus
 }

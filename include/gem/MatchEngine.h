@@ -14,6 +14,12 @@ void match_find(const BoardModel* b, MatchResult* out);									//扫全盘横�
 void match_resolve_cascade(BoardModel* b, CascadeResult* out);							//多轮消除，每轮结果写进CascadeStep
 int match_find_hint(const BoardModel* b, Pos* outA, Pos* outB);							//找一组可行的相邻交换，找到返回1，否则返回0；只读
 
+//拓展功能：双彩虹
+//判断a、b两格是否均为SPECIAL_RAINBOW；是返回1，越界或不是返回0；只读，不修改棋盘与rng
+int match_is_rainbow_pair(const BoardModel* b, Pos a, Pos b2);
+//交换两颗相邻彩虹宝石并清空全屏64格，随后下落补充并继续普通级联；参数不满足时不修改棋盘，out->stepCount/totalScore置0
+void match_resolve_rainbow_swap(BoardModel* b, Pos a, Pos b2, CascadeResult* out);
+
 #ifdef __cplusplus
 }
 #endif

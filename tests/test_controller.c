@@ -172,7 +172,10 @@ static void test_cascade_no_empty_and_total(void)
                 if (rep->stepCount >= 2) {
                     int i, sum = 0;
                     for (i = 0; i < rep->stepCount; i++) {
+                        int expCombo = i / 5 + 1;   /* 拓展积分：第1~5轮×1，第6~10轮×2… */
+                        if (expCombo > 5) expCombo = 5;
                         TEST_ASSERT_EQ(i + 1, rep->steps[i].round);
+                        TEST_ASSERT_EQ(expCombo, rep->steps[i].combo);
                         sum += rep->steps[i].score;
                     }
                     TEST_ASSERT_EQ(sum, rep->gained);
@@ -595,6 +598,242 @@ static void test_stress_random_walk(void)
     }
 }
 
+/* ===== 拓展功能：积分与星级结算 ===== */
+static void test_extension_stars(void)
+{
+    const int targets[] = { 0, -5 };
+    int i, S;
+    LevelConfig lv;
+
+    /* 先用一次相同的合法交换拿到确定的得分 S */
+    lv.name = "星级基准"; lv.targetScore = 1000000; lv.moves = 10; lv.seed = 7u;
+    {
+        GameController* c = controller_create(&lv, 1);
+        TEST_ASSERT(c != NULL);
+        if (c == NULL) return;
+        ctrl_set_board(c, kCornerBoard);
+        TEST_ASSERT_EQ(1, controller_try_swap(c, ctrl_pos(0, 0), ctrl_pos(1, 0)));
+        S = controller_hud(c).score;
+        TEST_ASSERT(S >= 6);
+        controller_destroy(c);
+    }
+
+    /* target <= 0 一律 1 星 */
+    for (i = 0; i < 2; i++) {
+        GameController* c;
+        lv.targetScore = targets[i];
+        c = controller_create(&lv, 1);
+        ctrl_set_board(c, kCornerBoard);
+        TEST_ASSERT_EQ(1, controller_try_swap(c, ctrl_pos(0, 0), ctrl_pos(1, 0)));
+        TEST_ASSERT_EQ(1, controller_stars(c));
+        controller_destroy(c);
+    }
+
+    /* 未达标：1 星 */
+    lv.targetScore = S + 1;
+    {
+        GameController* c = controller_create(&lv, 1);
+        ctrl_set_board(c, kCornerBoard);
+        TEST_ASSERT_EQ(1, controller_try_swap(c, ctrl_pos(0, 0), ctrl_pos(1, 0)));
+        TEST_ASSERT_EQ(1, controller_stars(c));
+        controller_destroy(c);
+    }
+
+    /* 达到 1.5 倍但未到 2 倍：2 星（边界含 S*2 == 3*target） */
+    lv.targetScore = (2 * S) / 3;
+    {
+        GameController* c = controller_create(&lv, 1);
+        ctrl_set_board(c, kCornerBoard);
+        TEST_ASSERT_EQ(1, controller_try_swap(c, ctrl_pos(0, 0), ctrl_pos(1, 0)));
+        TEST_ASSERT_EQ(2, controller_stars(c));
+        controller_destroy(c);
+    }
+
+    /* 达到 2 倍：3 星（边界含 S == 2*target） */
+    lv.targetScore = S / 2;
+    {
+        GameController* c = controller_create(&lv, 1);
+        ctrl_set_board(c, kCornerBoard);
+        TEST_ASSERT_EQ(1, controller_try_swap(c, ctrl_pos(0, 0), ctrl_pos(1, 0)));
+        TEST_ASSERT_EQ(3, controller_stars(c));
+        controller_destroy(c);
+    }
+}
+
+/* 双彩虹盘面：左上角 (0,0) 红彩虹、(0,1) 绿彩虹，其余为斜纹无匹配盘面 */
+static const char* kDoubleRainbowBoard =
+    "04 14 20 30 40 00 10 20\n"
+    "10 20 30 40 00 10 20 30\n"
+    "20 30 40 00 10 20 30 40\n"
+    "30 40 00 10 20 30 40 00\n"
+    "40 00 10 20 30 40 00 10\n"
+    "00 10 20 30 40 00 10 20\n"
+    "10 20 30 40 00 10 20 30\n"
+    "20 30 40 00 10 20 30 40\n";
+
+/* 联动盘面：第一行 (0,0) 红彩虹、(0,1) 红特殊宝石（参数 spToken）、(0,2) 红普通 */
+static const char* kLinkRowsAfter0 =
+    "10 20 30 40 00 10 20 30\n"
+    "20 30 40 00 10 20 30 40\n"
+    "30 40 00 10 20 30 40 00\n"
+    "40 00 10 20 30 40 00 10\n"
+    "00 10 20 30 40 00 10 20\n"
+    "10 20 30 40 00 10 20 30\n"
+    "20 30 40 00 10 20 30 40\n";
+
+static int ext_make_link_board(char* buf, int cap, const char* spToken)
+{
+    return snprintf(buf, cap, "04 %s 00 30 40 00 10 20\n%s", spToken, kLinkRowsAfter0);
+}
+
+static int ext_is_cleared(const CascadeStep* step, int r, int c)
+{
+    int i;
+    for (i = 0; i < step->clearedCount; i++) {
+        if (step->cleared[i].r == r && step->cleared[i].c == c) return 1;
+    }
+    return 0;
+}
+
+static void test_extension_rainbow_pair_and_swap(void)
+{
+    BoardModel b;
+    CascadeResult cas;
+    Pos p00 = ctrl_pos(0, 0);
+    Pos p01 = ctrl_pos(0, 1);
+    Pos ha, hb;
+    uint32_t rng0;
+    BoardState snap0;
+    int r, c;
+
+    /* 1) match_is_rainbow_pair：越界/非彩虹返回 0，双彩虹返回 1，只读 */
+    board_init(&b, 7u);
+    TEST_ASSERT_EQ(1, board_load_dump(&b, kDoubleRainbowBoard));
+    rng0 = b.rng;
+    TEST_ASSERT_EQ(1, match_is_rainbow_pair(&b, p00, p01));
+    TEST_ASSERT_EQ(0, match_is_rainbow_pair(&b, p00, ctrl_pos(0, 2)));
+    TEST_ASSERT_EQ(0, match_is_rainbow_pair(&b, p00, ctrl_pos(-1, 0)));
+    TEST_ASSERT_EQ(0, match_is_rainbow_pair(&b, p00, ctrl_pos(8, 0)));
+    TEST_ASSERT_EQ(0, match_is_rainbow_pair(NULL, p00, p01));
+    TEST_ASSERT_EQ(rng0, b.rng);
+    /* 提示也能找到双彩虹这一组合法交换 */
+    TEST_ASSERT_EQ(1, match_find_hint(&b, &ha, &hb));
+    TEST_ASSERT_EQ(0, ha.r);
+    TEST_ASSERT_EQ(0, ha.c);
+    TEST_ASSERT_EQ(0, hb.r);
+    TEST_ASSERT_EQ(1, hb.c);
+
+    /* 2) 参数不合法时不改棋盘与 rng，结果清零 */
+    snap0 = board_snapshot(&b);
+    match_resolve_rainbow_swap(&b, p00, ctrl_pos(0, 2), &cas);
+    TEST_ASSERT_EQ(0, cas.stepCount);
+    TEST_ASSERT_EQ(0, cas.totalScore);
+    {
+        BoardState now = board_snapshot(&b);
+        TEST_ASSERT(memcmp(&now, &snap0, sizeof(BoardState)) == 0);
+    }
+    TEST_ASSERT_EQ(rng0, b.rng);
+
+    /* 3) 合法双彩虹：交换后第1轮清全屏64格 */
+    match_resolve_rainbow_swap(&b, p00, p01, &cas);
+    TEST_ASSERT(cas.stepCount >= 1);
+    TEST_ASSERT_EQ(1, cas.steps[0].round);
+    TEST_ASSERT_EQ(1, cas.steps[0].combo);
+    TEST_ASSERT_EQ(64, cas.steps[0].clearedCount);
+    TEST_ASSERT_EQ(0, cas.steps[0].spawnCount);
+    TEST_ASSERT_EQ(640, cas.steps[0].score);
+    TEST_ASSERT_EQ(0, cas.steps[0].cleared[0].r);
+    TEST_ASSERT_EQ(0, cas.steps[0].cleared[0].c);
+    TEST_ASSERT_EQ(7, cas.steps[0].cleared[63].r);
+    TEST_ASSERT_EQ(7, cas.steps[0].cleared[63].c);
+    /* before 是交换后的盘面：两格的彩虹互相换了位 */
+    TEST_ASSERT_EQ(1, cas.steps[0].before.cells[0][0].color);   /* 原来是 (0,1) 的绿 */
+    TEST_ASSERT_EQ(0, cas.steps[0].before.cells[0][1].color);   /* 原来是 (0,0) 的红 */
+    {
+        int sum = 0;
+        for (r = 0; r < cas.stepCount; r++) sum += cas.steps[r].score;
+        TEST_ASSERT_EQ(sum, cas.totalScore);
+        for (c = 0; c < BOARD_COLS; c++) {
+            TEST_ASSERT(board_at(&b, BOARD_ROWS - 1, c)->color != GEM_EMPTY);
+        }
+    }
+}
+
+static void test_extension_rainbow_swap_controller(void)
+{
+    LevelConfig lv = { "双彩虹", 1000000, 10, 123u };
+    GameController* c = controller_create(&lv, 1);
+    BoardState before;
+    const TurnReport* rep;
+    int i, sum = 0;
+
+    TEST_ASSERT(c != NULL);
+    if (c == NULL) return;
+    ctrl_set_board(c, kDoubleRainbowBoard);
+    before = board_snapshot(controller_board(c));
+
+    TEST_ASSERT_EQ(1, controller_try_swap(c, ctrl_pos(0, 0), ctrl_pos(0, 1)));
+    rep = controller_last_report(c);
+    TEST_ASSERT_EQ(TURN_DONE, rep->kind);
+    TEST_ASSERT(rep->stepCount >= 1);
+    TEST_ASSERT_EQ(64, rep->steps[0].clearedCount);
+    TEST_ASSERT_EQ(640, rep->steps[0].score);
+    for (i = 0; i < rep->stepCount; i++) sum += rep->steps[i].score;
+    TEST_ASSERT_EQ(sum, rep->gained);
+    TEST_ASSERT_EQ(rep->gained, controller_hud(c).score);
+    TEST_ASSERT_EQ(9, controller_hud(c).movesLeft);
+    TEST_ASSERT_EQ(PHASE_ANIMATING, controller_hud(c).phase);
+    TEST_ASSERT(memcmp(&before, &rep->boardBefore, sizeof(BoardState)) == 0);
+
+    /* 播完动画后撤销：棋盘、分数、步数完整恢复 */
+    controller_finish_animation(c);
+    controller_undo(c);
+    TEST_ASSERT(ctrl_board_equals(c, before));
+    TEST_ASSERT_EQ(0, controller_hud(c).score);
+    TEST_ASSERT_EQ(10, controller_hud(c).movesLeft);
+    TEST_ASSERT_EQ(PHASE_IDLE, controller_hud(c).phase);
+    controller_destroy(c);
+}
+
+static void test_extension_rainbow_linkage(void)
+{
+    const char* spTokens[] = { "01", "02", "03" };   /* LineH / LineV / Bomb */
+    int t;
+
+    for (t = 0; t < 3; t++) {
+        char text[512];
+        BoardModel b;
+        CascadeResult cas;
+        uint32_t rng0, rng1;
+        uint8_t expectedColor;
+
+        TEST_ASSERT(ext_make_link_board(text, (int)sizeof(text), spTokens[t]) > 0);
+        board_init(&b, 99u);
+        TEST_ASSERT_EQ(1, board_load_dump(&b, text));
+        rng0 = b.rng;
+
+        match_resolve_cascade(&b, &cas);
+        TEST_ASSERT(cas.stepCount >= 1);
+        if (cas.stepCount < 1) continue;
+
+        /* 彩虹清以 (0,0) 为中心的 5×5（9格），其中 (0,1) 的行/列/炸弹被转为普通宝石保留 */
+        TEST_ASSERT_EQ(1, cas.steps[0].round);
+        TEST_ASSERT_EQ(1, cas.steps[0].combo);
+        TEST_ASSERT_EQ(8, cas.steps[0].clearedCount);
+        TEST_ASSERT_EQ(0, cas.steps[0].spawnCount);
+        TEST_ASSERT_EQ(80, cas.steps[0].score);
+        TEST_ASSERT_EQ(0, ext_is_cleared(&cas.steps[0], 0, 1));
+        TEST_ASSERT_EQ(1, ext_is_cleared(&cas.steps[0], 0, 0));
+        TEST_ASSERT_EQ(1, ext_is_cleared(&cas.steps[0], 2, 2));
+
+        /* 转换后的普通宝石：颜色取自下一个 LCG 值，special 必为 NONE；重力后落到 (2,1) */
+        rng1 = rng0 * 1664525u + 1013904223u;
+        expectedColor = (uint8_t)((rng1 >> 16) % 5u);
+        TEST_ASSERT_EQ(expectedColor, cas.steps[0].after.cells[2][1].color);
+        TEST_ASSERT_EQ(SPECIAL_NONE, cas.steps[0].after.cells[2][1].special);
+    }
+}
+
 void run_controller_tests(void)
 {
     test_invalid_swap();
@@ -608,4 +847,8 @@ void run_controller_tests(void)
     test_config_accessors_and_restart();
     test_select_cell_rules();
     test_stress_random_walk();
+    test_extension_stars();
+    test_extension_rainbow_pair_and_swap();
+    test_extension_rainbow_swap_controller();
+    test_extension_rainbow_linkage();
 }
