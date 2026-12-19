@@ -1,0 +1,540 @@
+﻿#include "gem/MatchEngine.h"
+#include "gem/BoardModel.h"
+#include "Test.h"
+#include <string.h>
+
+//摆盘描述：把底色盘的(r,c)改成指定颜色和特殊类型
+typedef struct {
+	int r, c;
+	int color;
+	int special;
+} CellSpec;
+
+//底色用黄/紫相间的棋盘格，本身没有三连；按specs改完格子后走board_load_dump摆盘
+static void match_load_board(BoardModel* b, const CellSpec specs[], int n) {
+	char text[1024];
+	int pos = 0;
+	for (int r = 0; r < BOARD_ROWS; r++) {
+		for (int c = 0; c < BOARD_COLS; c++) {
+			int color = 2 + (r + c) % 2;
+			int special = SPECIAL_NONE;
+			for (int k = 0; k < n; k++) {
+				if (specs[k].r == r && specs[k].c == c) {
+					color = specs[k].color;
+					special = specs[k].special;
+					break;
+				}
+			}
+			text[pos++] = (char)('0' + color);
+			text[pos++] = (char)('0' + special);
+			text[pos++] = (c == BOARD_COLS - 1) ? '\n' : ' ';
+		}
+	}
+	text[pos] = '\0';
+	TEST_ASSERT_EQ(1, board_load_dump(b, text));
+}
+
+//铺一张(r+c)%3的三色盘：本身没有三连，任意相邻交换也凑不出三连
+static void match_load_no_hint_board(BoardModel* b) {
+	char text[1024];
+	int pos = 0;
+	for (int r = 0; r < BOARD_ROWS; r++) {
+		for (int c = 0; c < BOARD_COLS; c++) {
+			text[pos++] = (char)('0' + (r + c) % 3);
+			text[pos++] = '0';
+			text[pos++] = (c == BOARD_COLS - 1) ? '\n' : ' ';
+		}
+	}
+	text[pos] = '\0';
+	TEST_ASSERT_EQ(1, board_load_dump(b, text));
+}
+
+//格子在不在Pos数组里，在返回下标，不在返回-1
+static int pos_index(const Pos cells[], int count, int r, int c) {
+	for (int i = 0; i < count; i++) {
+		if (cells[i].r == r && cells[i].c == c) {
+			return i;
+		}
+	}
+	return -1;
+}
+
+//检查Pos数组按(r,c)严格递增、都在棋盘内、互不重复
+static int cells_sorted(const Pos cells[], int count) {
+	for (int i = 0; i < count; i++) {
+		if (!board_in_bounds(cells[i].r, cells[i].c)) {
+			return 0;
+		}
+		if (i > 0) {
+			int prev = cells[i - 1].r * BOARD_COLS + cells[i - 1].c;
+			int cur = cells[i].r * BOARD_COLS + cells[i].c;
+			if (prev >= cur) {
+				return 0;
+			}
+		}
+	}
+	return 1;
+}
+
+//本轮倍率：第1~5轮×1，第6~10轮×2，第11~15轮×3，第16~20轮×4，第21轮起×5
+static int round_mult(int round) {
+	if (round <= 0) {
+		return 1;
+	}
+	int m = (round - 1) / 5 + 1;
+	return m > 5 ? 5 : m;
+}
+
+//检查多轮级联的公共不变量：轮号、倍率、分数、相邻两轮的棋盘衔接
+static void check_cascade_steps(BoardModel* b, CascadeResult* cr) {
+	int total = 0;
+	TEST_ASSERT(cr->stepCount <= MAX_ROUNDS);
+	for (int i = 0; i < cr->stepCount; i++) {
+		CascadeStep* s = &cr->steps[i];
+		TEST_ASSERT_EQ(i + 1, s->round);
+		int combo = round_mult(s->round);
+		TEST_ASSERT_EQ(combo, s->combo);
+		TEST_ASSERT_EQ(s->clearedCount * 10 * combo + 50 * s->spawnCount, s->score);
+		TEST_ASSERT(cells_sorted(s->cleared, s->clearedCount));
+		total += s->score;
+		if (i + 1 < cr->stepCount) {
+			TEST_ASSERT(memcmp(&s->after, &cr->steps[i + 1].before, sizeof(BoardState)) == 0);
+		}
+	}
+	TEST_ASSERT_EQ(total, cr->totalScore);
+	if (cr->stepCount > 0) {
+		BoardState last = board_snapshot(b);
+		TEST_ASSERT(memcmp(&last, &cr->steps[cr->stepCount - 1].after, sizeof(BoardState)) == 0);
+	}
+}
+
+//横3：一组3格，不生成特殊宝石
+static void test_horizontal_three(void) {
+	BoardModel b;
+	MatchResult mr;
+	CellSpec specs[] = {
+		{2, 4, GEM_RED, SPECIAL_NONE},
+		{2, 5, GEM_RED, SPECIAL_NONE},
+		{2, 6, GEM_RED, SPECIAL_NONE}
+	};
+	match_load_board(&b, specs, 3);
+	match_find(&b, &mr);
+	TEST_ASSERT_EQ(1, mr.groupCount);
+	TEST_ASSERT_EQ(3, mr.cellCount);
+	TEST_ASSERT_EQ(3, mr.groups[0].cellCount);
+	TEST_ASSERT_EQ(GEM_RED, mr.groups[0].color);
+	TEST_ASSERT_EQ(SPECIAL_NONE, mr.groups[0].spawn);
+	TEST_ASSERT_EQ(-1, mr.groups[0].spawnPos.r);
+	TEST_ASSERT_EQ(-1, mr.groups[0].spawnPos.c);
+	TEST_ASSERT(pos_index(mr.groups[0].cells, 3, 2, 4) >= 0);
+	TEST_ASSERT(pos_index(mr.groups[0].cells, 3, 2, 5) >= 0);
+	TEST_ASSERT(pos_index(mr.groups[0].cells, 3, 2, 6) >= 0);
+	TEST_ASSERT(cells_sorted(mr.cells, mr.cellCount));
+}
+
+//竖3：一组3格
+static void test_vertical_three(void) {
+	BoardModel b;
+	MatchResult mr;
+	CellSpec specs[] = {
+		{1, 4, GEM_GREEN, SPECIAL_NONE},
+		{2, 4, GEM_GREEN, SPECIAL_NONE},
+		{3, 4, GEM_GREEN, SPECIAL_NONE}
+	};
+	match_load_board(&b, specs, 3);
+	match_find(&b, &mr);
+	TEST_ASSERT_EQ(1, mr.groupCount);
+	TEST_ASSERT_EQ(3, mr.cellCount);
+	TEST_ASSERT_EQ(3, mr.groups[0].cellCount);
+	TEST_ASSERT_EQ(GEM_GREEN, mr.groups[0].color);
+	TEST_ASSERT(pos_index(mr.groups[0].cells, 3, 1, 4) >= 0);
+	TEST_ASSERT(pos_index(mr.groups[0].cells, 3, 2, 4) >= 0);
+	TEST_ASSERT(pos_index(mr.groups[0].cells, 3, 3, 4) >= 0);
+}
+
+//横竖交叉：公共格只算一次，组数为1，整组生成Bomb
+static void test_cross_group(void) {
+	BoardModel b;
+	MatchResult mr;
+	CellSpec specs[] = {
+		{3, 1, GEM_RED, SPECIAL_NONE}, {3, 2, GEM_RED, SPECIAL_NONE},
+		{3, 3, GEM_RED, SPECIAL_NONE}, {3, 4, GEM_RED, SPECIAL_NONE},
+		{3, 5, GEM_RED, SPECIAL_NONE},
+		{1, 3, GEM_RED, SPECIAL_NONE}, {2, 3, GEM_RED, SPECIAL_NONE},
+		{4, 3, GEM_RED, SPECIAL_NONE}, {5, 3, GEM_RED, SPECIAL_NONE}
+	};
+	match_load_board(&b, specs, 9);
+	match_find(&b, &mr);
+	TEST_ASSERT_EQ(1, mr.groupCount);
+	TEST_ASSERT_EQ(9, mr.cellCount);
+	TEST_ASSERT_EQ(9, mr.groups[0].cellCount);
+	TEST_ASSERT_EQ(SPECIAL_BOMB, mr.groups[0].spawn);
+	TEST_ASSERT_EQ(3, mr.groups[0].spawnPos.r);
+	TEST_ASSERT_EQ(3, mr.groups[0].spawnPos.c);
+	TEST_ASSERT_EQ(1, pos_index(mr.groups[0].cells, 9, 3, 3) >= 0);
+	TEST_ASSERT(cells_sorted(mr.groups[0].cells, 9));
+	TEST_ASSERT(cells_sorted(mr.cells, mr.cellCount));
+}
+
+//交叉3+3（L/T形）：5格，生成Bomb，spawnPos取排序后的中间格
+static void test_l_shape_bomb(void) {
+	BoardModel b;
+	MatchResult mr;
+	CellSpec specs[] = {
+		{0, 0, GEM_GREEN, SPECIAL_NONE}, {0, 1, GEM_GREEN, SPECIAL_NONE},
+		{0, 2, GEM_GREEN, SPECIAL_NONE}, {1, 1, GEM_GREEN, SPECIAL_NONE},
+		{2, 1, GEM_GREEN, SPECIAL_NONE}
+	};
+	match_load_board(&b, specs, 5);
+	match_find(&b, &mr);
+	TEST_ASSERT_EQ(1, mr.groupCount);
+	TEST_ASSERT_EQ(5, mr.groups[0].cellCount);
+	TEST_ASSERT_EQ(SPECIAL_BOMB, mr.groups[0].spawn);
+	TEST_ASSERT_EQ(0, mr.groups[0].spawnPos.r);
+	TEST_ASSERT_EQ(2, mr.groups[0].spawnPos.c);
+}
+
+//横4：生成LineH，spawnPos是中间靠后的格
+static void test_horizontal_four_lineh(void) {
+	BoardModel b;
+	MatchResult mr;
+	CellSpec specs[] = {
+		{5, 1, GEM_BLUE, SPECIAL_NONE}, {5, 2, GEM_BLUE, SPECIAL_NONE},
+		{5, 3, GEM_BLUE, SPECIAL_NONE}, {5, 4, GEM_BLUE, SPECIAL_NONE}
+	};
+	match_load_board(&b, specs, 4);
+	match_find(&b, &mr);
+	TEST_ASSERT_EQ(1, mr.groupCount);
+	TEST_ASSERT_EQ(4, mr.groups[0].cellCount);
+	TEST_ASSERT_EQ(SPECIAL_LINE_H, mr.groups[0].spawn);
+	TEST_ASSERT_EQ(5, mr.groups[0].spawnPos.r);
+	TEST_ASSERT_EQ(3, mr.groups[0].spawnPos.c);
+}
+
+//竖4：生成LineV，spawnPos是中间靠后的格
+static void test_vertical_four_linev(void) {
+	BoardModel b;
+	MatchResult mr;
+	CellSpec specs[] = {
+		{1, 4, GEM_GREEN, SPECIAL_NONE}, {2, 4, GEM_GREEN, SPECIAL_NONE},
+		{3, 4, GEM_GREEN, SPECIAL_NONE}, {4, 4, GEM_GREEN, SPECIAL_NONE}
+	};
+	match_load_board(&b, specs, 4);
+	match_find(&b, &mr);
+	TEST_ASSERT_EQ(1, mr.groupCount);
+	TEST_ASSERT_EQ(4, mr.groups[0].cellCount);
+	TEST_ASSERT_EQ(SPECIAL_LINE_V, mr.groups[0].spawn);
+	TEST_ASSERT_EQ(3, mr.groups[0].spawnPos.r);
+	TEST_ASSERT_EQ(4, mr.groups[0].spawnPos.c);
+}
+
+//横5：生成Rainbow
+static void test_horizontal_five_rainbow(void) {
+	BoardModel b;
+	MatchResult mr;
+	CellSpec specs[] = {
+		{5, 1, GEM_RED, SPECIAL_NONE}, {5, 2, GEM_RED, SPECIAL_NONE},
+		{5, 3, GEM_RED, SPECIAL_NONE}, {5, 4, GEM_RED, SPECIAL_NONE},
+		{5, 5, GEM_RED, SPECIAL_NONE}
+	};
+	match_load_board(&b, specs, 5);
+	match_find(&b, &mr);
+	TEST_ASSERT_EQ(1, mr.groupCount);
+	TEST_ASSERT_EQ(5, mr.groups[0].cellCount);
+	TEST_ASSERT_EQ(SPECIAL_RAINBOW, mr.groups[0].spawn);
+	TEST_ASSERT_EQ(5, mr.groups[0].spawnPos.r);
+	TEST_ASSERT_EQ(3, mr.groups[0].spawnPos.c);
+}
+
+//两组互不相交的横3：组按最小格升序排列
+static void test_two_groups(void) {
+	BoardModel b;
+	MatchResult mr;
+	CellSpec specs[] = {
+		{1, 0, GEM_GREEN, SPECIAL_NONE}, {1, 1, GEM_GREEN, SPECIAL_NONE},
+		{1, 2, GEM_GREEN, SPECIAL_NONE},
+		{5, 4, GEM_RED, SPECIAL_NONE}, {5, 5, GEM_RED, SPECIAL_NONE},
+		{5, 6, GEM_RED, SPECIAL_NONE}
+	};
+	match_load_board(&b, specs, 6);
+	match_find(&b, &mr);
+	TEST_ASSERT_EQ(2, mr.groupCount);
+	TEST_ASSERT_EQ(6, mr.cellCount);
+	TEST_ASSERT_EQ(1, mr.groups[0].cells[0].r);
+	TEST_ASSERT_EQ(0, mr.groups[0].cells[0].c);
+	TEST_ASSERT_EQ(5, mr.groups[1].cells[0].r);
+	TEST_ASSERT_EQ(4, mr.groups[1].cells[0].c);
+	TEST_ASSERT(cells_sorted(mr.cells, mr.cellCount));
+}
+
+//无匹配的盘面
+static void test_no_match(void) {
+	BoardModel b;
+	MatchResult mr;
+	match_load_board(&b, NULL, 0);
+	match_find(&b, &mr);
+	TEST_ASSERT_EQ(0, mr.groupCount);
+	TEST_ASSERT_EQ(0, mr.cellCount);
+}
+
+//多轮级联：第一轮消掉第0列下方竖3，上方的绿宝石落下后第二轮和第6行的两颗绿宝石成横3
+static void test_multi_round_cascade(void) {
+	BoardModel b;
+	MatchResult mr;
+	CascadeResult cr;
+	CellSpec specs[] = {
+		{5, 0, GEM_RED, SPECIAL_NONE}, {6, 0, GEM_RED, SPECIAL_NONE},
+		{7, 0, GEM_RED, SPECIAL_NONE},
+		{3, 0, GEM_GREEN, SPECIAL_NONE},
+		{6, 1, GEM_GREEN, SPECIAL_NONE}, {6, 2, GEM_GREEN, SPECIAL_NONE}
+	};
+	match_load_board(&b, specs, 6);
+	match_find(&b, &mr);
+	TEST_ASSERT_EQ(1, mr.groupCount);
+	TEST_ASSERT_EQ(3, mr.groups[0].cellCount);
+	TEST_ASSERT_EQ(GEM_RED, mr.groups[0].color);
+
+	b.rng = 20261218u;
+	match_resolve_cascade(&b, &cr);
+	TEST_ASSERT(cr.stepCount >= 2);
+	TEST_ASSERT_EQ(1, cr.steps[0].round);
+	TEST_ASSERT_EQ(3, cr.steps[0].clearedCount);
+	TEST_ASSERT_EQ(30, cr.steps[0].score);
+	TEST_ASSERT(pos_index(cr.steps[0].cleared, 3, 5, 0) >= 0);
+	TEST_ASSERT(pos_index(cr.steps[0].cleared, 3, 6, 0) >= 0);
+	TEST_ASSERT(pos_index(cr.steps[0].cleared, 3, 7, 0) >= 0);
+	TEST_ASSERT_EQ(2, cr.steps[1].round);
+	TEST_ASSERT(pos_index(cr.steps[1].cleared, cr.steps[1].clearedCount, 6, 0) >= 0);
+	TEST_ASSERT(pos_index(cr.steps[1].cleared, cr.steps[1].clearedCount, 6, 1) >= 0);
+	TEST_ASSERT(pos_index(cr.steps[1].cleared, cr.steps[1].clearedCount, 6, 2) >= 0);
+	check_cascade_steps(&b, &cr);
+}
+
+//横4生成特殊宝石：生成格保留、不记入cleared，计分加上每颗50
+static void test_spawn_kept_in_cascade(void) {
+	BoardModel b;
+	CascadeResult cr;
+	CellSpec specs[] = {
+		{5, 1, GEM_BLUE, SPECIAL_NONE}, {5, 2, GEM_BLUE, SPECIAL_NONE},
+		{5, 3, GEM_BLUE, SPECIAL_NONE}, {5, 4, GEM_BLUE, SPECIAL_NONE}
+	};
+	match_load_board(&b, specs, 4);
+	b.rng = 12345u;
+	match_resolve_cascade(&b, &cr);
+	TEST_ASSERT(cr.stepCount >= 1);
+	TEST_ASSERT_EQ(1, cr.steps[0].spawnCount);
+	TEST_ASSERT_EQ(5, cr.steps[0].spawns[0].r);
+	TEST_ASSERT_EQ(3, cr.steps[0].spawns[0].c);
+	TEST_ASSERT_EQ(3, cr.steps[0].clearedCount);
+	TEST_ASSERT_EQ(3 * 10 + 50, cr.steps[0].score);
+	TEST_ASSERT(pos_index(cr.steps[0].cleared, 3, 5, 3) < 0);
+	TEST_ASSERT_EQ(SPECIAL_LINE_H, cr.steps[0].after.cells[5][3].special);
+	TEST_ASSERT_EQ(GEM_BLUE, cr.steps[0].after.cells[5][3].color);
+	check_cascade_steps(&b, &cr);
+}
+
+//已有横线宝石被匹配：清除整行8格
+static void test_line_h_trigger(void) {
+	BoardModel b;
+	CascadeResult cr;
+	CellSpec specs[] = {
+		{7, 0, GEM_RED, SPECIAL_LINE_H},
+		{7, 1, GEM_RED, SPECIAL_NONE}, {7, 2, GEM_RED, SPECIAL_NONE}
+	};
+	match_load_board(&b, specs, 3);
+	b.rng = 999u;
+	match_resolve_cascade(&b, &cr);
+	TEST_ASSERT(cr.stepCount >= 1);
+	TEST_ASSERT_EQ(8, cr.steps[0].clearedCount);
+	TEST_ASSERT_EQ(80, cr.steps[0].score);
+	for (int c = 0; c < BOARD_COLS; c++) {
+		TEST_ASSERT(pos_index(cr.steps[0].cleared, 8, 7, c) >= 0);
+	}
+	check_cascade_steps(&b, &cr);
+}
+
+//角落炸弹：3×3越界部分忽略，共5格
+static void test_bomb_corner(void) {
+	BoardModel b;
+	CascadeResult cr;
+	int cleared = 0;
+	CellSpec specs[] = {
+		{0, 0, GEM_RED, SPECIAL_BOMB},
+		{0, 1, GEM_RED, SPECIAL_NONE}, {0, 2, GEM_RED, SPECIAL_NONE}
+	};
+	match_load_board(&b, specs, 3);
+	b.rng = 7u;
+	match_resolve_cascade(&b, &cr);
+	TEST_ASSERT(cr.stepCount >= 1);
+	TEST_ASSERT_EQ(5, cr.steps[0].clearedCount);
+	TEST_ASSERT_EQ(50, cr.steps[0].score);
+	cleared = pos_index(cr.steps[0].cleared, cr.steps[0].clearedCount, 1, 1);
+	TEST_ASSERT(cleared >= 0);
+	TEST_ASSERT(pos_index(cr.steps[0].cleared, cr.steps[0].clearedCount, 1, 0) >= 0);
+	check_cascade_steps(&b, &cr);
+}
+
+//Rainbow四邻接同色BFS：把通过(0,1)连过来的红宝石一起清掉（共4格）
+static void test_rainbow_bfs(void) {
+	BoardModel b;
+	CascadeResult cr;
+	CellSpec specs[] = {
+		{0, 0, GEM_RED, SPECIAL_RAINBOW},
+		{0, 1, GEM_RED, SPECIAL_NONE}, {0, 2, GEM_RED, SPECIAL_NONE},
+		{1, 1, GEM_RED, SPECIAL_NONE}
+	};
+	match_load_board(&b, specs, 4);
+	b.rng = 42u;
+	match_resolve_cascade(&b, &cr);
+	TEST_ASSERT(cr.stepCount >= 1);
+	TEST_ASSERT_EQ(4, cr.steps[0].clearedCount);
+	TEST_ASSERT_EQ(40, cr.steps[0].score);
+	TEST_ASSERT(pos_index(cr.steps[0].cleared, 4, 1, 1) >= 0);
+	check_cascade_steps(&b, &cr);
+}
+
+//hint有解：交换(0,2)和(0,3)后第一行出现红3连；试完不动棋盘也不动rng
+static void test_hint_solution(void) {
+	BoardModel b;
+	MatchResult mr;
+	BoardState before;
+	BoardState after;
+	CellSpec specs[] = {
+		{0, 0, GEM_RED, SPECIAL_NONE}, {0, 1, GEM_RED, SPECIAL_NONE},
+		{0, 2, GEM_BLUE, SPECIAL_NONE}, {0, 3, GEM_RED, SPECIAL_NONE}
+	};
+	match_load_board(&b, specs, 4);
+	match_find(&b, &mr);
+	TEST_ASSERT_EQ(0, mr.groupCount);
+	b.rng = 20261218u;
+	before = board_snapshot(&b);
+	uint32_t rngBefore = b.rng;
+	Pos outA = { -1, -1 };
+	Pos outB = { -1, -1 };
+	TEST_ASSERT_EQ(1, match_find_hint(&b, &outA, &outB));
+	TEST_ASSERT_EQ(0, outA.r);
+	TEST_ASSERT_EQ(2, outA.c);
+	TEST_ASSERT_EQ(0, outB.r);
+	TEST_ASSERT_EQ(3, outB.c);
+	after = board_snapshot(&b);
+	TEST_ASSERT(memcmp(&before, &after, sizeof(BoardState)) == 0);
+	TEST_ASSERT_EQ(rngBefore, b.rng);
+}
+
+//hint无解：纯棋盘格没有三连，任意相邻交换也凑不出三连
+static void test_hint_no_solution(void) {
+	BoardModel b;
+	MatchResult mr;
+	Pos outA = { -1, -1 };
+	Pos outB = { -1, -1 };
+	match_load_no_hint_board(&b);
+	match_find(&b, &mr);
+	TEST_ASSERT_EQ(0, mr.groupCount);
+	TEST_ASSERT_EQ(0, match_find_hint(&b, &outA, &outB));
+}
+
+//双彩虹：match_is_rainbow_pair只认两颗都在界内且都是彩虹
+static void test_rainbow_pair(void) {
+	BoardModel b;
+	CellSpec specs[] = {
+		{4, 3, GEM_RED, SPECIAL_RAINBOW},
+		{4, 4, GEM_BLUE, SPECIAL_RAINBOW}
+	};
+	Pos a = { 4, 3 };
+	Pos b2 = { 4, 4 };
+	Pos bad = { 4, 6 };
+	Pos outOf = { -1, 0 };
+	match_load_board(&b, specs, 2);
+	TEST_ASSERT_EQ(1, match_is_rainbow_pair(&b, a, b2));
+	TEST_ASSERT_EQ(0, match_is_rainbow_pair(&b, a, bad));
+	TEST_ASSERT_EQ(0, match_is_rainbow_pair(&b, a, outOf));
+}
+
+//双彩虹交换：第一轮清全屏64格、640分；不满足条件时棋盘和rng不变、输出清零
+static void test_rainbow_swap(void) {
+	BoardModel b;
+	CascadeResult cr;
+	BoardState before;
+	BoardState after;
+	CellSpec specs[] = {
+		{4, 3, GEM_RED, SPECIAL_RAINBOW},
+		{4, 4, GEM_BLUE, SPECIAL_RAINBOW}
+	};
+	Pos a = { 4, 3 };
+	Pos b2 = { 4, 4 };
+	Pos bad = { 0, 0 };
+	match_load_board(&b, specs, 2);
+	b.rng = 20261218u;
+	match_resolve_rainbow_swap(&b, a, b2, &cr);
+	TEST_ASSERT(cr.stepCount >= 1);
+	TEST_ASSERT_EQ(1, cr.steps[0].round);
+	TEST_ASSERT_EQ(64, cr.steps[0].clearedCount);
+	TEST_ASSERT_EQ(640, cr.steps[0].score);
+	TEST_ASSERT_EQ(0, cr.steps[0].spawnCount);
+	TEST_ASSERT(cells_sorted(cr.steps[0].cleared, 64));
+	check_cascade_steps(&b, &cr);
+
+	match_load_board(&b, specs, 2);
+	b.rng = 777u;
+	before = board_snapshot(&b);
+	cr.stepCount = 99;
+	cr.totalScore = 99;
+	match_resolve_rainbow_swap(&b, a, bad, &cr);
+	TEST_ASSERT_EQ(0, cr.stepCount);
+	TEST_ASSERT_EQ(0, cr.totalScore);
+	after = board_snapshot(&b);
+	TEST_ASSERT(memcmp(&before, &after, sizeof(BoardState)) == 0);
+	TEST_ASSERT_EQ(777u, b.rng);
+}
+
+//彩虹与横线宝石同轮触发：彩虹清5×5，横线宝石转为随机颜色普通宝石并保留
+static void test_rainbow_linkage(void) {
+	BoardModel b;
+	MatchResult mr;
+	CascadeResult cr;
+	CellSpec specs[] = {
+		{0, 0, GEM_RED, SPECIAL_RAINBOW},
+		{0, 1, GEM_RED, SPECIAL_NONE}, {0, 2, GEM_RED, SPECIAL_NONE},
+		{7, 0, GEM_BLUE, SPECIAL_LINE_H},
+		{7, 1, GEM_BLUE, SPECIAL_NONE}, {7, 2, GEM_BLUE, SPECIAL_NONE}
+	};
+	match_load_board(&b, specs, 6);
+	match_find(&b, &mr);
+	TEST_ASSERT_EQ(2, mr.groupCount);
+	b.rng = 555u;
+	match_resolve_cascade(&b, &cr);
+	TEST_ASSERT(cr.stepCount >= 1);
+	TEST_ASSERT_EQ(11, cr.steps[0].clearedCount);
+	TEST_ASSERT_EQ(110, cr.steps[0].score);
+	TEST_ASSERT_EQ(0, cr.steps[0].spawnCount);
+	TEST_ASSERT(pos_index(cr.steps[0].cleared, cr.steps[0].clearedCount, 7, 0) < 0);
+	TEST_ASSERT(pos_index(cr.steps[0].cleared, cr.steps[0].clearedCount, 1, 1) >= 0);
+	TEST_ASSERT(pos_index(cr.steps[0].cleared, cr.steps[0].clearedCount, 2, 2) >= 0);
+	TEST_ASSERT(pos_index(cr.steps[0].cleared, cr.steps[0].clearedCount, 7, 1) >= 0);
+	TEST_ASSERT_EQ(SPECIAL_NONE, cr.steps[0].after.cells[7][0].special);
+	uint32_t rng = 555u * 1664525u + 1013904223u;
+	TEST_ASSERT_EQ((int)((rng >> 16) % 5u), cr.steps[0].after.cells[7][0].color);
+	check_cascade_steps(&b, &cr);
+}
+
+void run_match_tests(void) {
+	test_horizontal_three();
+	test_vertical_three();
+	test_cross_group();
+	test_l_shape_bomb();
+	test_horizontal_four_lineh();
+	test_vertical_four_linev();
+	test_horizontal_five_rainbow();
+	test_two_groups();
+	test_no_match();
+	test_multi_round_cascade();
+	test_spawn_kept_in_cascade();
+	test_line_h_trigger();
+	test_bomb_corner();
+	test_rainbow_bfs();
+	test_rainbow_pair();
+	test_rainbow_swap();
+	test_rainbow_linkage();
+	test_hint_solution();
+	test_hint_no_solution();
+}
