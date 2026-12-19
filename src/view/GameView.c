@@ -39,7 +39,7 @@
 #define PANEL_W     224
 
 #define OVERLAY_W   400
-#define OVERLAY_H   240
+#define OVERLAY_H   280
 #define OVERLAY_X   ((WIN_W - OVERLAY_W) / 2)
 #define OVERLAY_Y   ((WIN_H - OVERLAY_H) / 2)
 
@@ -62,9 +62,9 @@ static const RECT kBtnHint    = { PANEL_X, 182, PANEL_X + PANEL_W, 240 };
 static const RECT kBtnRestart = { PANEL_X, 252, PANEL_X + PANEL_W, 310 };
 static const RECT kOverlayBtn = {
     OVERLAY_X + (OVERLAY_W - 190) / 2,
-    OVERLAY_Y + 152,
+    OVERLAY_Y + 198,
     OVERLAY_X + (OVERLAY_W - 190) / 2 + 190,
-    OVERLAY_Y + 208
+    OVERLAY_Y + 254
 };
 
 /* ---------------- A-C2 绘制映射常量表 ---------------- */
@@ -1010,6 +1010,8 @@ static void draw_overlay(GameView* v, HDC dc, const HudState* hud)
     const wchar_t* btnLabel;
     COLORREF accent;
     int clear = (hud->phase == PHASE_LEVEL_CLEAR);
+    int stars = controller_stars(v->ctrl);
+    int i;
 
     if (clear) {
         wcopy(title, 32, L"过关！");
@@ -1035,11 +1037,22 @@ static void draw_overlay(GameView* v, HDC dc, const HudState* hud)
                     RGB(36, 42, 66), accent, 3);
 
     draw_text(dc, v->fontHuge, clear ? RGB(255, 236, 170) : RGB(255, 170, 160),
-              title, OVERLAY_X, OVERLAY_Y + 20, OVERLAY_W, 68,
+              title, OVERLAY_X, OVERLAY_Y + 14, OVERLAY_W, 56,
               DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     draw_text(dc, v->fontNormal, RGB(214, 222, 240),
-              sub, OVERLAY_X + 12, OVERLAY_Y + 92, OVERLAY_W - 24, 40,
+              sub, OVERLAY_X + 12, OVERLAY_Y + 72, OVERLAY_W - 24, 36,
               DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+    /* 拓展功能：结算星级（1~3星） */
+    for (i = 0; i < 3; i++) {
+        double cx = OVERLAY_X + OVERLAY_W / 2.0 + (i - 1) * 62.0;
+        double cy = OVERLAY_Y + 150.0;
+        if (i < stars) {
+            draw_star_marker(dc, cx, cy, 22.0, RGB(255, 214, 90), RGB(120, 84, 18));
+        } else {
+            draw_star_marker(dc, cx, cy, 22.0, RGB(58, 64, 86), RGB(28, 32, 48));
+        }
+    }
 
     draw_button(v, dc, &kOverlayBtn, btnLabel, 1, v->hover == BTN_OVERLAY, 1, accent);
 }

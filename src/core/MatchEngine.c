@@ -165,10 +165,65 @@ static void match_spread(ClearCtx* ctx, Pos p, Special sp) {
 	}
 }
 
+//拓展功能：彩虹宝石与行/列/炸弹联动时，清除以彩虹宝石为中心的5×5范围
+static void match_mark_5x5(ClearCtx* ctx, Pos p) {
+	for (int dr = -2; dr <= 2; dr++) {
+		for (int dc = -2; dc <= 2; dc++) {
+			match_mark_cell(ctx, p.r + dr, p.c + dc);
+		}
+	}
+}
+
+//按BoardModel的LCG约定取下一个颜色（0..4），用于联动时把行/列/炸弹转成普通宝石
+static uint32_t match_next_random_color(BoardModel* b) {
+	b->rng = b->rng * 1664525u + 1013904223u;
+	return (b->rng >> 16) % 5u;
+}
+
+//把本轮触发的行/列/炸弹宝石转为颜色随机的普通宝石并保留在棋盘上
+static void match_convert_special(ClearCtx* ctx, BoardModel* b, Pos p) {
+	ctx->mark[p.r][p.c] = 0;
+	ctx->keep[p.r][p.c] = 1;
+	b->grid[p.r][p.c].color = (uint8_t)match_next_random_color(b);
+	b->grid[p.r][p.c].special = SPECIAL_NONE;
+}
+
+//用正常规则试跑一遍触发队列，判断本轮是否同时触发了彩虹与行/列/炸弹
+static int match_round_has_linkage(const ClearCtx* ctx) {
+	ClearCtx tmp = *ctx;
+	int hasRainbow = 0;
+	int hasLineOrBomb = 0;
+
+	while (tmp.head < tmp.tail) {
+		Pos p = tmp.queue[tmp.head++];
+		Special sp = (Special)tmp.before->cells[p.r][p.c].special;
+		if (sp == SPECIAL_RAINBOW) {
+			hasRainbow = 1;
+		}
+		else if (sp == SPECIAL_LINE_H || sp == SPECIAL_LINE_V || sp == SPECIAL_BOMB) {
+			hasLineOrBomb = 1;
+		}
+		if (hasRainbow && hasLineOrBomb) {
+			return 1;
+		}
+		match_spread(&tmp, p, sp);
+	}
+	return hasRainbow && hasLineOrBomb;
+}
+
+//本轮倍率：第1~5轮×1，第6~10轮×2，第11~15轮×3，第16~20轮×4，第21轮起×5
+static int round_multiplier(int round) {
+	int m;
+	if (round <= 0) {
+		return 1;
+	}
+	m = (round - 1) / 5 + 1;
+	return m > 5 ? 5 : m;
+}
+
 //单轮得分：消除格数×10×倍率 + 生成特殊宝石×50
 static int round_score(int clearedCount, int round, int spawnCount) {
-	int combo = round < 5 ? round : 5;
-	return clearedCount * 10 * combo + 50 * spawnCount;
+	return clearedCount * 10 * round_multiplier(round) + 50 * spawnCount;
 }
 
 void match_find(const BoardModel* b, MatchResult* out) {//扫全盘横竖≥3连，共享格合并成组，定特殊宝石
@@ -301,6 +356,92 @@ void match_find(const BoardModel* b, MatchResult* out) {//扫全盘横竖≥3连
 	}
 }
 
+//解析一轮：扫描→生成→清除→扩散→计分→下落；没有匹配返回0
+static int match_resolve_round(BoardModel* b, CascadeResult* out, int round) {
+	MatchResult mr;
+	match_find(b, &mr);
+	if (mr.groupCount == 0) {
+		return 0;
+	}
+
+	CascadeStep* step = &out->steps[out->stepCount];
+	step->round = round;
+	step->combo = round_multiplier(round);
+	step->clearedCount = 0;
+	step->spawnCount = 0;
+	step->score = 0;
+	step->before = board_snapshot(b);
+
+	ClearCtx ctx;
+	memset(&ctx, 0, sizeof(ctx));
+	ctx.before = &step->before;
+
+	//先给每组定特殊宝石，生成格保留，其余格标记消除
+	for (int g = 0; g < mr.groupCount; g++) {
+		MatchGroup* group = &mr.groups[g];
+		if (group->spawn != SPECIAL_NONE) {
+			step->spawns[step->spawnCount] = group->spawnPos;
+			step->spawnCount++;
+			ctx.keep[group->spawnPos.r][group->spawnPos.c] = 1;
+			b->grid[group->spawnPos.r][group->spawnPos.c].color = (uint8_t)group->color;
+			b->grid[group->spawnPos.r][group->spawnPos.c].special = (uint8_t)group->spawn;
+		}
+		for (int i = 0; i < group->cellCount; i++) {
+			Pos p = group->cells[i];
+			if (ctx.keep[p.r][p.c]) {
+				continue;
+			}
+			match_mark_cell(&ctx, p.r, p.c);
+		}
+	}
+
+	//处理被清掉的特殊宝石，直到队列为空
+	if (match_round_has_linkage(&ctx)) {
+		//拓展功能：同一轮同时触发彩虹与行/列/炸弹
+		//彩虹清5×5范围，同时触发的行/列/炸弹转为随机颜色的普通宝石并保留
+		while (ctx.head < ctx.tail) {
+			Pos p = ctx.queue[ctx.head++];
+			Special sp = (Special)ctx.before->cells[p.r][p.c].special;
+			if (sp == SPECIAL_RAINBOW) {
+				match_mark_5x5(&ctx, p);
+			}
+			else if (sp == SPECIAL_LINE_H || sp == SPECIAL_LINE_V || sp == SPECIAL_BOMB) {
+				match_convert_special(&ctx, b, p);
+			}
+		}
+	}
+	else {
+		while (ctx.head < ctx.tail) {
+			Pos p = ctx.queue[ctx.head++];
+			Special sp = (Special)ctx.before->cells[p.r][p.c].special;
+			match_spread(&ctx, p, sp);
+		}
+	}
+
+	//按(r,c)升序收集本轮清除格并真正清空
+	for (int r = 0; r < BOARD_ROWS; r++) {
+		for (int c = 0; c < BOARD_COLS; c++) {
+			if (!ctx.mark[r][c]) {
+				continue;
+			}
+			Pos p;
+			p.r = r;
+			p.c = c;
+			step->cleared[step->clearedCount] = p;
+			step->clearedCount++;
+			board_erase(b, p);
+		}
+	}
+
+	step->score = round_score(step->clearedCount, round, step->spawnCount);
+	board_apply_gravity_and_refill(b);
+	step->after = board_snapshot(b);
+
+	out->stepCount++;
+	out->totalScore += step->score;
+	return 1;
+}
+
 void match_resolve_cascade(BoardModel* b, CascadeResult* out) {//多轮消除：扫描→生成→清除→扩散→计分→下落→再扫描
 	if (!out) {
 		return;
@@ -312,71 +453,63 @@ void match_resolve_cascade(BoardModel* b, CascadeResult* out) {//多轮消除：
 	}
 
 	for (int round = 1; round <= MAX_ROUNDS; round++) {
-		MatchResult mr;
-		match_find(b, &mr);
-		if (mr.groupCount == 0) {
+		if (!match_resolve_round(b, out, round)) {
 			break;
 		}
+	}
+}
 
-		CascadeStep* step = &out->steps[out->stepCount];
-		step->round = round;
-		step->combo = round < 5 ? round : 5;
-		step->clearedCount = 0;
-		step->spawnCount = 0;
-		step->score = 0;
-		step->before = board_snapshot(b);
+int match_is_rainbow_pair(const BoardModel* b, Pos a, Pos b2) {//两格均为彩虹宝石返回1；只读
+	if (!b) {
+		return 0;
+	}
+	if (!board_in_bounds(a.r, a.c) || !board_in_bounds(b2.r, b2.c)) {
+		return 0;
+	}
+	return b->grid[a.r][a.c].special == SPECIAL_RAINBOW &&
+	       b->grid[b2.r][b2.c].special == SPECIAL_RAINBOW;
+}
 
-		ClearCtx ctx;
-		memset(&ctx, 0, sizeof(ctx));
-		ctx.before = &step->before;
+void match_resolve_rainbow_swap(BoardModel* b, Pos a, Pos b2, CascadeResult* out) {//双彩虹交换：交换→清全屏→下落补充→后续普通级联
+	if (!out) {
+		return;
+	}
+	out->stepCount = 0;
+	out->totalScore = 0;
+	if (!b || !match_is_rainbow_pair(b, a, b2) || !board_are_adjacent(a, b2)) {
+		return;
+	}
 
-		//先给每组定特殊宝石，生成格保留，其余格标记消除
-		for (int g = 0; g < mr.groupCount; g++) {
-			MatchGroup* group = &mr.groups[g];
-			if (group->spawn != SPECIAL_NONE) {
-				step->spawns[step->spawnCount] = group->spawnPos;
-				step->spawnCount++;
-				ctx.keep[group->spawnPos.r][group->spawnPos.c] = 1;
-				b->grid[group->spawnPos.r][group->spawnPos.c].color = (uint8_t)group->color;
-				b->grid[group->spawnPos.r][group->spawnPos.c].special = (uint8_t)group->spawn;
-			}
-			for (int i = 0; i < group->cellCount; i++) {
-				Pos p = group->cells[i];
-				if (ctx.keep[p.r][p.c]) {
-					continue;
-				}
-				match_mark_cell(&ctx, p.r, p.c);
-			}
+	board_swap(b, a, b2);
+
+	//第1轮：全屏64格全部清除
+	CascadeStep* step = &out->steps[0];
+	step->round = 1;
+	step->combo = round_multiplier(1);
+	step->before = board_snapshot(b);
+	step->clearedCount = 0;
+	step->spawnCount = 0;
+	for (int r = 0; r < BOARD_ROWS; r++) {
+		for (int c = 0; c < BOARD_COLS; c++) {
+			Pos p;
+			p.r = r;
+			p.c = c;
+			step->cleared[step->clearedCount] = p;
+			step->clearedCount++;
+			board_erase(b, p);
 		}
+	}
+	step->score = round_score(step->clearedCount, 1, step->spawnCount);
+	board_apply_gravity_and_refill(b);
+	step->after = board_snapshot(b);
+	out->stepCount = 1;
+	out->totalScore = step->score;
 
-		//处理被清掉的特殊宝石，直到队列为空
-		while (ctx.head < ctx.tail) {
-			Pos p = ctx.queue[ctx.head++];
-			Special sp = (Special)ctx.before->cells[p.r][p.c].special;
-			match_spread(&ctx, p, sp);
+	//后续普通级联从第2轮继续
+	for (int round = 2; round <= MAX_ROUNDS && out->stepCount < MAX_ROUNDS; round++) {
+		if (!match_resolve_round(b, out, round)) {
+			break;
 		}
-
-		//按(r,c)升序收集本轮清除格并真正清空
-		for (int r = 0; r < BOARD_ROWS; r++) {
-			for (int c = 0; c < BOARD_COLS; c++) {
-				if (!ctx.mark[r][c]) {
-					continue;
-				}
-				Pos p;
-				p.r = r;
-				p.c = c;
-				step->cleared[step->clearedCount] = p;
-				step->clearedCount++;
-				board_erase(b, p);
-			}
-		}
-
-		step->score = round_score(step->clearedCount, round, step->spawnCount);
-		board_apply_gravity_and_refill(b);
-		step->after = board_snapshot(b);
-
-		out->stepCount++;
-		out->totalScore += step->score;
 	}
 }
 
@@ -396,6 +529,11 @@ int match_find_hint(const BoardModel* b, Pos* outA, Pos* outB) {//逐格试右�
 				other.c = c + (dir == 0 ? 1 : 0);
 				if (!board_in_bounds(other.r, other.c)) {
 					continue;
+				}
+				if (match_is_rainbow_pair(b, a, other)) {//双彩虹交换也是合法操作
+					*outA = a;
+					*outB = other;
+					return 1;
 				}
 				board_swap(&copy, a, other);
 				MatchResult mr;
