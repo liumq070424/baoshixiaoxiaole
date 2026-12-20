@@ -1,8 +1,9 @@
-/* src/view/GameView.h —— 成员C：图形界面（纯 Win32 GDI 实现）
+/* src/view/GameView.h —— 图形界面（纯 Win32 GDI 实现）
  *
- * 对 main.c 只暴露三个生命周期函数；View 只读控制器接口
+ * 对外只暴露生命周期函数；View 只读控制器接口
  * （controller_board / controller_hud / controller_last_report），
  * 不自己计算消除规则，动画播完后调用 controller_finish_animation。
+ * 主界面、选关、对局三个画面在 View 内部切换，外部不必关心。
  */
 #ifndef GEM_GAME_VIEW_H
 #define GEM_GAME_VIEW_H
@@ -16,9 +17,9 @@ extern "C" {
 
 typedef struct GameView GameView;
 
-/* 创建窗口与绘图资源并绑定控制器（不接管 controller 的所有权）。
-   失败返回 NULL。 */
-GameView* view_create(GameController* controller);
+/* 创建窗口与绘图资源并绑定控制器和关卡表（都不接管所有权，levels 在 View 存活期间必须一直有效）。
+   levels 的每一项会出现在选关界面；失败返回 NULL。 */
+GameView* view_create(GameController* controller, const LevelConfig* levels, int levelCount);
 
 /* 释放全部绘图资源与窗口；不销毁 controller。 */
 void view_destroy(GameView* v);
