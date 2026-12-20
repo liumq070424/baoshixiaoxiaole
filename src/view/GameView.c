@@ -58,6 +58,8 @@ enum {
     BTN_MENU_START,
     BTN_MENU_EXIT,
     BTN_SELECT_BACK,
+    BTN_PAGE_PREV,
+    BTN_PAGE_NEXT,
     BTN_BACK,
     BTN_LEVEL_BASE = 16     /* 关卡卡片：BTN_LEVEL_BASE + 关卡下标 */
 };
@@ -86,12 +88,18 @@ static const RECT kBtnMenuExit  = { 270, 406, 530, 470 };
 /* 对局内“返回选关”按钮 */
 static const RECT kBtnGameBack  = { PANEL_X, 586, PANEL_X + PANEL_W, 634 };
 
-/* 选关界面：卡片按 3 列自动排 */
+/* 选关界面：每页 2 行 × 3 列共 6 张卡片，左右各一个翻页按钮 */
 #define SELECT_COLS        3
+#define SELECT_ROWS        2
+#define SELECT_PER_PAGE    (SELECT_COLS * SELECT_ROWS)
+#define SELECT_AREA_LEFT   88
+#define SELECT_AREA_RIGHT  712
 #define SELECT_AREA_TOP    150
 #define SELECT_AREA_BOTTOM 566
-#define SELECT_CARD_GAP    20
+#define SELECT_CARD_GAP    16
 static const RECT kBtnSelectBack = { 28, 584, 220, 632 };
+static const RECT kBtnPagePrev   = { 18, 328, 62, 388 };
+static const RECT kBtnPageNext   = { 738, 328, 782, 388 };
 
 /* ---------------- A-C2 绘制映射常量表 ---------------- */
 
@@ -192,6 +200,7 @@ struct GameView {
     ViewScreen screen;              /* 当前画面 */
     const LevelConfig* levels;      /* 关卡表（main.c 的 kLevels，View 不负责释放） */
     int levelCount;
+    int levelPage;                  /* 选关当前页，从 0 开始 */
 
     HDC memDC;
     HBITMAP memBmp;
@@ -920,40 +929,49 @@ static int menu_hit_test(GameView* v, int x, int y)
     return BTN_NONE;
 }
 
-/* 第 idx 张关卡卡片的矩形；3 列自动排，卡片高度随行数缩放 */
-static int level_card_rect(const GameView* v, int idx, RECT* out)
+/* 当前页内第 slot 张卡片（0..5）的矩形；固定 2×3 布局，第二行留空给以后的关卡 */
+static int level_card_rect(int slot, RECT* out)
 {
-    int rows, cols = SELECT_COLS;
     int cardW, cardH, gap = SELECT_CARD_GAP;
-    int startX, startY, r, c;
+    int areaW = SELECT_AREA_RIGHT - SELECT_AREA_LEFT;
     int areaH = SELECT_AREA_BOTTOM - SELECT_AREA_TOP;
-    if (!out || !v || idx < 0 || idx >= v->levelCount) return 0;
-    rows = (v->levelCount + cols - 1) / cols;
-    startX = 40;
-    cardW = (WIN_W - 2 * startX - (cols - 1) * gap) / cols;
-    cardH = (areaH - (rows - 1) * gap) / rows;
-    if (cardH > 220) cardH = 220;
-    startY = SELECT_AREA_TOP + (areaH - (rows * cardH + (rows - 1) * gap)) / 2;
-    r = idx / cols;
-    c = idx % cols;
+    int startX, r, c;
+    if (!out || slot < 0 || slot >= SELECT_PER_PAGE) return 0;
+    cardW = (areaW - (SELECT_COLS - 1) * gap) / SELECT_COLS;
+    cardH = (areaH - (SELECT_ROWS - 1) * gap) / SELECT_ROWS;
+    startX = SELECT_AREA_LEFT + (areaW - (SELECT_COLS * cardW + (SELECT_COLS - 1) * gap)) / 2;
+    r = slot / SELECT_COLS;
+    c = slot % SELECT_COLS;
     out->left = startX + c * (cardW + gap);
-    out->top = startY + r * (cardH + gap);
+    out->top = SELECT_AREA_TOP + r * (cardH + gap);
     out->right = out->left + cardW;
     out->bottom = out->top + cardH;
     return 1;
 }
 
-/* 选关界面命中：返回按钮或关卡卡片 */
+/* 关卡总页数，至少 1 页 */
+static int level_page_count(const GameView* v)
+{
+    if (!v || v->levelCount <= 0) return 1;
+    return (v->levelCount + SELECT_PER_PAGE - 1) / SELECT_PER_PAGE;
+}
+
+/* 选关界面命中：返回按钮、翻页按钮（只有一页时灰掉不响应）或当前页的关卡卡片 */
 static int select_hit_test(GameView* v, int x, int y)
 {
     POINT pt;
     RECT rc;
-    int i;
+    int slot, idx;
+    int pages = level_page_count(v);
     pt.x = x;
     pt.y = y;
     if (PtInRect(&kBtnSelectBack, pt)) return BTN_SELECT_BACK;
-    for (i = 0; i < v->levelCount; i++) {
-        if (level_card_rect(v, i, &rc) && PtInRect(&rc, pt)) return BTN_LEVEL_BASE + i;
+    if (v->levelPage > 0 && PtInRect(&kBtnPagePrev, pt)) return BTN_PAGE_PREV;
+    if (v->levelPage + 1 < pages && PtInRect(&kBtnPageNext, pt)) return BTN_PAGE_NEXT;
+    for (slot = 0; slot < SELECT_PER_PAGE; slot++) {
+        idx = v->levelPage * SELECT_PER_PAGE + slot;
+        if (idx >= v->levelCount) break;
+        if (level_card_rect(slot, &rc) && PtInRect(&rc, pt)) return BTN_LEVEL_BASE + idx;
     }
     return BTN_NONE;
 }
@@ -1172,11 +1190,15 @@ static void draw_level_select(GameView* v, HDC dc)
     RECT full;
     wchar_t buf[64];
     int i;
+    int pages = level_page_count(v);
     full.left = 0;
     full.top = 0;
     full.right = WIN_W;
     full.bottom = WIN_H;
     fill_solid_rect(dc, &full, dimmed(v, RGB(24, 28, 44)));
+
+    if (v->levelPage >= pages) v->levelPage = pages - 1;
+    if (v->levelPage < 0) v->levelPage = 0;
 
     draw_text(dc, v->fontBig, dimmed(v, RGB(255, 236, 170)), L"选择关卡",
               0, 54, WIN_W, 60, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
@@ -1190,13 +1212,17 @@ static void draw_level_select(GameView* v, HDC dc)
                   0, 300, WIN_W, 40, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     }
 
-    for (i = 0; i < v->levelCount; i++) {
+    for (i = 0; i < SELECT_PER_PAGE; i++) {
         RECT rc;
-        const LevelConfig* lv = &v->levels[i];
-        int hov = (v->hover == BTN_LEVEL_BASE + i);
+        int idx = v->levelPage * SELECT_PER_PAGE + i;
+        const LevelConfig* lv;
+        int hov;
         COLORREF fill, border, nameCol;
         wchar_t nameBuf[64];
-        if (!level_card_rect(v, i, &rc)) continue;
+        if (idx >= v->levelCount) break;
+        lv = &v->levels[idx];
+        hov = (v->hover == BTN_LEVEL_BASE + idx);
+        if (!level_card_rect(i, &rc)) continue;
         if (lv->name && lv->name[0]) {
             MultiByteToWideChar(CP_UTF8, 0, lv->name, -1, nameBuf, 64);
             nameBuf[63] = L'\0';
@@ -1223,6 +1249,19 @@ static void draw_level_select(GameView* v, HDC dc)
                   rc.left + 8, rc.top + 70, rc.right - rc.left - 16, 26,
                   DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     }
+
+    draw_button(v, dc, &kBtnPagePrev, L"<", v->levelPage > 0,
+                v->hover == BTN_PAGE_PREV, 0, 0);
+    draw_button(v, dc, &kBtnPageNext, L">", v->levelPage + 1 < pages,
+                v->hover == BTN_PAGE_NEXT, 0, 0);
+
+    wcopy(buf, 64, L"第 ");
+    wappend_int(buf, 64, v->levelPage + 1);
+    wappend(buf, 64, L" / ");
+    wappend_int(buf, 64, pages);
+    wappend(buf, 64, L" 页");
+    draw_text(dc, v->fontSmall, dimmed(v, RGB(150, 162, 192)), buf,
+              300, 592, 200, 30, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
     draw_button(v, dc, &kBtnSelectBack, L"返回主菜单", 1,
                 v->hover == BTN_SELECT_BACK, 0, 0);
@@ -1446,6 +1485,7 @@ static void view_on_click(GameView* v, int x, int y)
     if (v->screen == SCREEN_MENU) {
         int hit = menu_hit_test(v, x, y);
         if (hit == BTN_MENU_START) {
+            v->levelPage = 0;
             v->screen = SCREEN_LEVEL_SELECT;
             v->dirty = 1;
         } else if (hit == BTN_MENU_EXIT) {
@@ -1457,6 +1497,12 @@ static void view_on_click(GameView* v, int x, int y)
         int hit = select_hit_test(v, x, y);
         if (hit == BTN_SELECT_BACK) {
             v->screen = SCREEN_MENU;
+            v->dirty = 1;
+        } else if (hit == BTN_PAGE_PREV) {
+            if (v->levelPage > 0) v->levelPage--;
+            v->dirty = 1;
+        } else if (hit == BTN_PAGE_NEXT) {
+            if (v->levelPage + 1 < level_page_count(v)) v->levelPage++;
             v->dirty = 1;
         } else if (hit >= BTN_LEVEL_BASE) {
             int idx = hit - BTN_LEVEL_BASE;
@@ -1663,6 +1709,7 @@ GameView* view_create(GameController* controller, const LevelConfig* levels, int
     v->ctrl = controller;
     v->levels = levels;
     v->levelCount = (levels && levelCount > 0) ? levelCount : 0;
+    v->levelPage = 0;
     v->screen = SCREEN_MENU;
     v->mouseX = -1;
     v->mouseY = -1;
