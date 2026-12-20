@@ -48,14 +48,26 @@
 #define DUR_CLEAR         280
 #define DUR_FALL          340
 
-/* 按钮编号 */
+/* 按钮/悬停编号 */
 enum {
     BTN_NONE = 0,
     BTN_UNDO,
     BTN_HINT,
     BTN_RESTART,
-    BTN_OVERLAY
+    BTN_OVERLAY,
+    BTN_MENU_START,
+    BTN_MENU_EXIT,
+    BTN_SELECT_BACK,
+    BTN_BACK,
+    BTN_LEVEL_BASE = 16     /* 关卡卡片：BTN_LEVEL_BASE + 关卡下标 */
 };
+
+/* 三个画面：主界面、选关、对局 */
+typedef enum {
+    SCREEN_MENU = 0,
+    SCREEN_LEVEL_SELECT,
+    SCREEN_GAME
+} ViewScreen;
 
 static const RECT kBtnUndo    = { PANEL_X, 112, PANEL_X + PANEL_W, 170 };
 static const RECT kBtnHint    = { PANEL_X, 182, PANEL_X + PANEL_W, 240 };
@@ -66,6 +78,20 @@ static const RECT kOverlayBtn = {
     OVERLAY_X + (OVERLAY_W - 190) / 2 + 190,
     OVERLAY_Y + 254
 };
+
+/* 主界面按钮 */
+static const RECT kBtnMenuStart = { 270, 316, 530, 380 };
+static const RECT kBtnMenuExit  = { 270, 406, 530, 470 };
+
+/* 对局内“返回选关”按钮 */
+static const RECT kBtnGameBack  = { PANEL_X, 586, PANEL_X + PANEL_W, 634 };
+
+/* 选关界面：卡片按 3 列自动排 */
+#define SELECT_COLS        3
+#define SELECT_AREA_TOP    150
+#define SELECT_AREA_BOTTOM 566
+#define SELECT_CARD_GAP    20
+static const RECT kBtnSelectBack = { 28, 584, 220, 632 };
 
 /* ---------------- A-C2 绘制映射常量表 ---------------- */
 
@@ -162,6 +188,10 @@ typedef enum {
 struct GameView {
     GameController* ctrl;
     HWND hwnd;
+
+    ViewScreen screen;              /* 当前画面 */
+    const LevelConfig* levels;      /* 关卡表（main.c 的 kLevels，View 不负责释放） */
+    int levelCount;
 
     HDC memDC;
     HBITMAP memBmp;
@@ -874,6 +904,57 @@ static int view_hit_test(GameView* v, int x, int y, const HudState* hud)
     if (PtInRect(&kBtnUndo, pt)) return BTN_UNDO;
     if (PtInRect(&kBtnHint, pt)) return BTN_HINT;
     if (PtInRect(&kBtnRestart, pt)) return BTN_RESTART;
+    if (PtInRect(&kBtnGameBack, pt)) return BTN_BACK;
+    return BTN_NONE;
+}
+
+/* 主界面按钮命中 */
+static int menu_hit_test(GameView* v, int x, int y)
+{
+    POINT pt;
+    (void)v;
+    pt.x = x;
+    pt.y = y;
+    if (PtInRect(&kBtnMenuStart, pt)) return BTN_MENU_START;
+    if (PtInRect(&kBtnMenuExit, pt)) return BTN_MENU_EXIT;
+    return BTN_NONE;
+}
+
+/* 第 idx 张关卡卡片的矩形；3 列自动排，卡片高度随行数缩放 */
+static int level_card_rect(const GameView* v, int idx, RECT* out)
+{
+    int rows, cols = SELECT_COLS;
+    int cardW, cardH, gap = SELECT_CARD_GAP;
+    int startX, startY, r, c;
+    int areaH = SELECT_AREA_BOTTOM - SELECT_AREA_TOP;
+    if (!out || !v || idx < 0 || idx >= v->levelCount) return 0;
+    rows = (v->levelCount + cols - 1) / cols;
+    startX = 40;
+    cardW = (WIN_W - 2 * startX - (cols - 1) * gap) / cols;
+    cardH = (areaH - (rows - 1) * gap) / rows;
+    if (cardH > 220) cardH = 220;
+    startY = SELECT_AREA_TOP + (areaH - (rows * cardH + (rows - 1) * gap)) / 2;
+    r = idx / cols;
+    c = idx % cols;
+    out->left = startX + c * (cardW + gap);
+    out->top = startY + r * (cardH + gap);
+    out->right = out->left + cardW;
+    out->bottom = out->top + cardH;
+    return 1;
+}
+
+/* 选关界面命中：返回按钮或关卡卡片 */
+static int select_hit_test(GameView* v, int x, int y)
+{
+    POINT pt;
+    RECT rc;
+    int i;
+    pt.x = x;
+    pt.y = y;
+    if (PtInRect(&kBtnSelectBack, pt)) return BTN_SELECT_BACK;
+    for (i = 0; i < v->levelCount; i++) {
+        if (level_card_rect(v, i, &rc) && PtInRect(&rc, pt)) return BTN_LEVEL_BASE + i;
+    }
     return BTN_NONE;
 }
 
@@ -973,7 +1054,7 @@ static void draw_side_panel(GameView* v, HDC dc, const HudState* hud)
     draw_button(v, dc, &kBtnRestart, L"重开", enabled, v->hover == BTN_RESTART, 0, 0);
 
     /* 连击倍率卡片 */
-    fill_round_rect(dc, PANEL_X, 326, PANEL_X + PANEL_W, 466, 14,
+    fill_round_rect(dc, PANEL_X, 326, PANEL_X + PANEL_W, 456, 14,
                     dimmed(v, RGB(32, 38, 58)), dimmed(v, RGB(56, 66, 98)), 2);
     draw_text(dc, v->fontSmall, dimmed(v, RGB(150, 162, 192)), L"连击倍率",
               PANEL_X, 336, PANEL_W, 24, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
@@ -984,23 +1065,25 @@ static void draw_side_panel(GameView* v, HDC dc, const HudState* hud)
               buf, PANEL_X, 366, PANEL_W, 76, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
     /* 状态 / 操作说明卡片 */
-    fill_round_rect(dc, PANEL_X, 482, PANEL_X + PANEL_W, 594, 14,
+    fill_round_rect(dc, PANEL_X, 470, PANEL_X + PANEL_W, 574, 14,
                     dimmed(v, RGB(32, 38, 58)), dimmed(v, RGB(56, 66, 98)), 2);
     if (v->statusText[0] && now < v->statusUntil) {
         draw_text(dc, v->fontSmall, dimmed(v, RGB(255, 214, 120)), v->statusText,
-                  PANEL_X + 8, 482, PANEL_W - 16, 112,
+                  PANEL_X + 8, 470, PANEL_W - 16, 104,
                   DT_CENTER | DT_VCENTER | DT_WORDBREAK);
     } else if (v->hintValid && now < v->hintUntil) {
         draw_text(dc, v->fontSmall, dimmed(v, RGB(120, 245, 255)),
                   L"已高亮一组\n可交换的相邻宝石",
-                  PANEL_X + 8, 482, PANEL_W - 16, 112,
+                  PANEL_X + 8, 470, PANEL_W - 16, 104,
                   DT_CENTER | DT_VCENTER | DT_WORDBREAK);
     } else {
         draw_text(dc, v->fontSmall, dimmed(v, RGB(150, 162, 192)),
                   L"点击一颗宝石选中\n再点相邻宝石交换",
-                  PANEL_X + 8, 482, PANEL_W - 16, 112,
+                  PANEL_X + 8, 470, PANEL_W - 16, 104,
                   DT_CENTER | DT_VCENTER | DT_WORDBREAK);
     }
+
+    draw_button(v, dc, &kBtnGameBack, L"返回选关", enabled, v->hover == BTN_BACK, 0, 0);
 }
 
 static void draw_overlay(GameView* v, HDC dc, const HudState* hud)
@@ -1057,6 +1140,94 @@ static void draw_overlay(GameView* v, HDC dc, const HudState* hud)
     draw_button(v, dc, &kOverlayBtn, btnLabel, 1, v->hover == BTN_OVERLAY, 1, accent);
 }
 
+/* ---------------- 主界面与选关界面 ---------------- */
+
+static void draw_menu(GameView* v, HDC dc)
+{
+    RECT full;
+    full.left = 0;
+    full.top = 0;
+    full.right = WIN_W;
+    full.bottom = WIN_H;
+    fill_solid_rect(dc, &full, dimmed(v, RGB(24, 28, 44)));
+
+    /* 中央底板 */
+    fill_round_rect(dc, 110, 100, 690, 560, 24,
+                    dimmed(v, RGB(32, 38, 58)), dimmed(v, RGB(70, 84, 124)), 2);
+
+    draw_text(dc, v->fontHuge, dimmed(v, RGB(255, 236, 170)), L"宝石消消乐",
+              0, 150, WIN_W, 84, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    draw_text(dc, v->fontNormal, dimmed(v, RGB(170, 182, 210)),
+              L"8×8 三消 · 连锁得分 · 特殊宝石",
+              0, 236, WIN_W, 34, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+    draw_button(v, dc, &kBtnMenuStart, L"开始游戏", 1,
+                v->hover == BTN_MENU_START, 0, 0);
+    draw_button(v, dc, &kBtnMenuExit, L"退出游戏", 1,
+                v->hover == BTN_MENU_EXIT, 0, 0);
+}
+
+static void draw_level_select(GameView* v, HDC dc)
+{
+    RECT full;
+    wchar_t buf[64];
+    int i;
+    full.left = 0;
+    full.top = 0;
+    full.right = WIN_W;
+    full.bottom = WIN_H;
+    fill_solid_rect(dc, &full, dimmed(v, RGB(24, 28, 44)));
+
+    draw_text(dc, v->fontBig, dimmed(v, RGB(255, 236, 170)), L"选择关卡",
+              0, 54, WIN_W, 60, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    draw_text(dc, v->fontSmall, dimmed(v, RGB(150, 162, 192)),
+              L"点击关卡卡片开始挑战",
+              0, 112, WIN_W, 26, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+    if (v->levelCount <= 0) {
+        draw_text(dc, v->fontNormal, dimmed(v, RGB(180, 190, 214)),
+                  L"暂无关卡",
+                  0, 300, WIN_W, 40, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    }
+
+    for (i = 0; i < v->levelCount; i++) {
+        RECT rc;
+        const LevelConfig* lv = &v->levels[i];
+        int hov = (v->hover == BTN_LEVEL_BASE + i);
+        COLORREF fill, border, nameCol;
+        wchar_t nameBuf[64];
+        if (!level_card_rect(v, i, &rc)) continue;
+        if (lv->name && lv->name[0]) {
+            MultiByteToWideChar(CP_UTF8, 0, lv->name, -1, nameBuf, 64);
+            nameBuf[63] = L'\0';
+        } else {
+            wcopy(nameBuf, 64, L"关卡");
+        }
+        fill = hov ? dimmed(v, RGB(62, 84, 138)) : dimmed(v, RGB(34, 40, 62));
+        border = hov ? dimmed(v, RGB(255, 226, 140)) : dimmed(v, RGB(84, 100, 146));
+        nameCol = hov ? dimmed(v, RGB(255, 242, 190)) : dimmed(v, RGB(255, 236, 170));
+        fill_round_rect(dc, rc.left, rc.top, rc.right, rc.bottom, 16, fill, border, hov ? 3 : 2);
+        draw_text(dc, v->fontButton, nameCol, nameBuf,
+                  rc.left + 10, rc.top + 7, rc.right - rc.left - 20, 32,
+                  DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        wcopy(buf, 64, L"目标 ");
+        wappend_int(buf, 64, lv->targetScore);
+        wappend(buf, 64, L" 分");
+        draw_text(dc, v->fontSmall, dimmed(v, RGB(214, 222, 240)), buf,
+                  rc.left + 8, rc.top + 42, rc.right - rc.left - 16, 26,
+                  DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        wcopy(buf, 64, L"步数 ");
+        wappend_int(buf, 64, lv->moves);
+        wappend(buf, 64, L" 步");
+        draw_text(dc, v->fontSmall, dimmed(v, RGB(170, 182, 210)), buf,
+                  rc.left + 8, rc.top + 70, rc.right - rc.left - 16, 26,
+                  DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    }
+
+    draw_button(v, dc, &kBtnSelectBack, L"返回主菜单", 1,
+                v->hover == BTN_SELECT_BACK, 0, 0);
+}
+
 /* ---------------- 整帧渲染 ---------------- */
 
 static void view_render(GameView* v)
@@ -1068,6 +1239,24 @@ static void view_render(GameView* v)
 
     if (!v || !v->memDC || !v->ctrl) return;
     dc = v->memDC;
+
+    if (v->screen == SCREEN_MENU) {
+        v->dim = 0.0;
+        v->gemAlpha = 1.0;
+        v->hover = menu_hit_test(v, v->mouseX, v->mouseY);
+        draw_menu(v, dc);
+        v->dirty = 0;
+        return;
+    }
+    if (v->screen == SCREEN_LEVEL_SELECT) {
+        v->dim = 0.0;
+        v->gemAlpha = 1.0;
+        v->hover = select_hit_test(v, v->mouseX, v->mouseY);
+        draw_level_select(v, dc);
+        v->dirty = 0;
+        return;
+    }
+
     hud = controller_hud(v->ctrl);
     if (v->hintValid && GetTickCount64() >= v->hintUntil) v->hintValid = 0;
     overlay = (hud.phase == PHASE_LEVEL_CLEAR || hud.phase == PHASE_GAME_OVER);
@@ -1253,6 +1442,34 @@ static void view_on_click(GameView* v, int x, int y)
     POINT pt;
 
     if (!v || !v->ctrl) return;
+
+    if (v->screen == SCREEN_MENU) {
+        int hit = menu_hit_test(v, x, y);
+        if (hit == BTN_MENU_START) {
+            v->screen = SCREEN_LEVEL_SELECT;
+            v->dirty = 1;
+        } else if (hit == BTN_MENU_EXIT) {
+            if (v->hwnd) PostMessageW(v->hwnd, WM_CLOSE, 0, 0);
+        }
+        return;
+    }
+    if (v->screen == SCREEN_LEVEL_SELECT) {
+        int hit = select_hit_test(v, x, y);
+        if (hit == BTN_SELECT_BACK) {
+            v->screen = SCREEN_MENU;
+            v->dirty = 1;
+        } else if (hit >= BTN_LEVEL_BASE) {
+            int idx = hit - BTN_LEVEL_BASE;
+            if (idx >= 0 && idx < v->levelCount) {
+                controller_start_level(v->ctrl, idx);
+                clear_transient(v);
+                v->screen = SCREEN_GAME;
+                v->dirty = 1;
+            }
+        }
+        return;
+    }
+
     if (v->animMode != ANIM_NONE) return;   /* 动画期间忽略点击 */
 
     c = v->ctrl;
@@ -1305,6 +1522,12 @@ static void view_on_click(GameView* v, int x, int y)
     }
     if (PtInRect(&kBtnRestart, pt)) {
         controller_restart_level(c);
+        clear_transient(v);
+        v->dirty = 1;
+        return;
+    }
+    if (PtInRect(&kBtnGameBack, pt)) {
+        v->screen = SCREEN_LEVEL_SELECT;
         clear_transient(v);
         v->dirty = 1;
         return;
@@ -1367,6 +1590,18 @@ static LRESULT CALLBACK view_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             view_on_click(v, v->mouseX, v->mouseY);
         }
         return 0;
+    case WM_KEYDOWN:
+        if (v && wParam == VK_ESCAPE) {
+            if (v->screen == SCREEN_GAME) {
+                v->screen = SCREEN_LEVEL_SELECT;
+                clear_transient(v);
+                v->dirty = 1;
+            } else if (v->screen == SCREEN_LEVEL_SELECT) {
+                v->screen = SCREEN_MENU;
+                v->dirty = 1;
+            }
+        }
+        return 0;
     case WM_CLOSE:
         DestroyWindow(hwnd);
         return 0;
@@ -1412,7 +1647,7 @@ static void destroy_resources(GameView* v)
     }
 }
 
-GameView* view_create(GameController* controller)
+GameView* view_create(GameController* controller, const LevelConfig* levels, int levelCount)
 {
     GameView* v;
     HDC screen;
@@ -1426,6 +1661,9 @@ GameView* view_create(GameController* controller)
     v = (GameView*)calloc(1, sizeof(GameView));
     if (!v) return NULL;
     v->ctrl = controller;
+    v->levels = levels;
+    v->levelCount = (levels && levelCount > 0) ? levelCount : 0;
+    v->screen = SCREEN_MENU;
     v->mouseX = -1;
     v->mouseY = -1;
     v->hintA.r = -1; v->hintA.c = -1;
