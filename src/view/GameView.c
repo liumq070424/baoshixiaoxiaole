@@ -914,7 +914,7 @@ static void draw_hud(GameView* v, HDC dc, const HudState* hud)
 
     /* 关卡 */
     wcopy(buf, 64, L"第 ");
-    wappend_int(buf, 64, hud->level);
+    wappend_int(buf, 64, hud->level + 1);	//hud.level 是 0 基下标，显示时从第 1 关算起
     wappend(buf, 64, L" 关");
     draw_text(dc, v->fontTitle, dimmed(v, RGB(255, 236, 170)), buf,
               28, 14, 130, 32, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
