@@ -283,14 +283,12 @@ static void match_apply_combo(ClearCtx* ctx, Pos a, Pos b2, Special spA, Special
 	}
 }
 
-//本轮倍率：第1~5轮×1，第6~10轮×2，第11~15轮×3，第16~20轮×4，第21轮起×5
+//本轮倍率：第1轮×1、第2轮×2、第3轮×3……第5轮起封顶×5（连击逐轮递增）
 static int round_multiplier(int round) {
-	int m;
 	if (round <= 0) {
 		return 1;
 	}
-	m = (round - 1) / 5 + 1;
-	return m > 5 ? 5 : m;
+	return round > 5 ? 5 : round;
 }
 
 //单轮得分：消除格数×10×倍率 + 生成特殊宝石×50
@@ -428,10 +426,62 @@ void match_find(const BoardModel* b, MatchResult* out) {//扫全盘横竖≥3连
 	}
 }
 
+//下落补位前更新“新生成宝石”标记矩阵：空位上方补入的格子记为 1（新生成），原有宝石随下落迁移原标记
+static void match_update_new_mask(const BoardModel* b, unsigned char isNew[BOARD_ROWS][BOARD_COLS]) {
+	unsigned char next[BOARD_ROWS][BOARD_COLS];
+	int c, r;
+	for (c = 0; c < BOARD_COLS; c++) {
+		unsigned char flags[BOARD_ROWS];
+		int count = 0;
+		int emptyCount;
+		for (r = 0; r < BOARD_ROWS; r++) {
+			if (b->grid[r][c].color != GEM_EMPTY) {
+				flags[count++] = isNew[r][c];
+			}
+		}
+		emptyCount = BOARD_ROWS - count;
+		for (r = 0; r < emptyCount; r++) {
+			next[r][c] = 1;	//顶部补位生成的新宝石
+		}
+		for (r = 0; r < count; r++) {
+			next[emptyCount + r][c] = flags[r];
+		}
+	}
+	memcpy(isNew, next, sizeof(next));
+}
+
+//过滤掉完全由本轮新生成宝石组成的匹配组；混有原有宝石的组保留（新宝石可与原有宝石相消）
+static void match_filter_new_groups(MatchResult* mr, const unsigned char isNew[BOARD_ROWS][BOARD_COLS]) {
+	int src, dst = 0;
+	for (src = 0; src < mr->groupCount; src++) {
+		MatchGroup* g = &mr->groups[src];
+		int hasOld = 0;
+		for (int i = 0; i < g->cellCount; i++) {
+			Pos p = g->cells[i];
+			if (!isNew[p.r][p.c]) {
+				hasOld = 1;
+				break;
+			}
+		}
+		if (!hasOld) {
+			continue;
+		}
+		if (dst != src) {
+			mr->groups[dst] = mr->groups[src];
+		}
+		dst++;
+	}
+	mr->groupCount = dst;
+}
+
 //解析一轮：扫描→生成→清除→扩散→计分→下落；没有匹配返回0
-static int match_resolve_round(BoardModel* b, CascadeResult* out, int round) {
+static int match_resolve_round(BoardModel* b, CascadeResult* out, int round,
+                               unsigned char isNew[BOARD_ROWS][BOARD_COLS]) {
 	MatchResult mr;
 	match_find(b, &mr);
+	if (mr.groupCount > 0) {
+		match_filter_new_groups(&mr, isNew);
+	}
 	if (mr.groupCount == 0) {
 		return 0;
 	}
@@ -485,6 +535,7 @@ static int match_resolve_round(BoardModel* b, CascadeResult* out, int round) {
 	}
 
 	step->score = round_score(step->clearedCount, round, step->spawnCount);
+	match_update_new_mask(b, isNew);
 	board_apply_gravity_and_refill(b);
 	step->after = board_snapshot(b);
 
@@ -503,9 +554,13 @@ void match_resolve_cascade(BoardModel* b, CascadeResult* out) {//多轮消除：
 		return;
 	}
 
-	for (int round = 1; round <= MAX_ROUNDS; round++) {
-		if (!match_resolve_round(b, out, round)) {
-			break;
+	{
+		unsigned char isNew[BOARD_ROWS][BOARD_COLS];
+		memset(isNew, 0, sizeof(isNew));
+		for (int round = 1; round <= MAX_ROUNDS; round++) {
+			if (!match_resolve_round(b, out, round, isNew)) {
+				break;
+			}
 		}
 	}
 }
@@ -551,15 +606,19 @@ void match_resolve_rainbow_swap(BoardModel* b, Pos a, Pos b2, CascadeResult* out
 		}
 	}
 	step->score = round_score(step->clearedCount, 1, step->spawnCount);
-	board_apply_gravity_and_refill(b);
-	step->after = board_snapshot(b);
-	out->stepCount = 1;
-	out->totalScore = step->score;
+	{
+		unsigned char isNew[BOARD_ROWS][BOARD_COLS];
+		memset(isNew, 1, sizeof(isNew));	//全盘清空后补位的 64 格全部为新生成宝石
+		board_apply_gravity_and_refill(b);
+		step->after = board_snapshot(b);
+		out->stepCount = 1;
+		out->totalScore = step->score;
 
-	//后续普通级联从第2轮继续
-	for (int round = 2; round <= MAX_ROUNDS && out->stepCount < MAX_ROUNDS; round++) {
-		if (!match_resolve_round(b, out, round)) {
-			break;
+		//后续普通级联从第2轮继续（新生成宝石之间不能直接相消）
+		for (int round = 2; round <= MAX_ROUNDS && out->stepCount < MAX_ROUNDS; round++) {
+			if (!match_resolve_round(b, out, round, isNew)) {
+				break;
+			}
 		}
 	}
 }
@@ -622,15 +681,20 @@ void match_resolve_special_combo(BoardModel* b, Pos a, Pos b2, CascadeResult* ou
 	}
 
 	step->score = round_score(step->clearedCount, 1, step->spawnCount);
-	board_apply_gravity_and_refill(b);
-	step->after = board_snapshot(b);
-	out->stepCount = 1;
-	out->totalScore = step->score;
+	{
+		unsigned char isNew[BOARD_ROWS][BOARD_COLS];
+		memset(isNew, 0, sizeof(isNew));
+		match_update_new_mask(b, isNew);
+		board_apply_gravity_and_refill(b);
+		step->after = board_snapshot(b);
+		out->stepCount = 1;
+		out->totalScore = step->score;
 
-	//第2轮起按普通级联继续
-	for (int round = 2; round <= MAX_ROUNDS && out->stepCount < MAX_ROUNDS; round++) {
-		if (!match_resolve_round(b, out, round)) {
-			break;
+		//第2轮起按普通级联继续
+		for (int round = 2; round <= MAX_ROUNDS && out->stepCount < MAX_ROUNDS; round++) {
+			if (!match_resolve_round(b, out, round, isNew)) {
+				break;
+			}
 		}
 	}
 }

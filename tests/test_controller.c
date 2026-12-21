@@ -172,8 +172,7 @@ static void test_cascade_no_empty_and_total(void)
                 if (rep->stepCount >= 2) {
                     int i, sum = 0;
                     for (i = 0; i < rep->stepCount; i++) {
-                        int expCombo = i / 5 + 1;   /* 拓展积分：第1~5轮×1，第6~10轮×2… */
-                        if (expCombo > 5) expCombo = 5;
+                        int expCombo = (i + 1) > 5 ? 5 : (i + 1);   /* 连击倍率：第1轮×1、第2轮×2……第5轮封顶×5 */
                         TEST_ASSERT_EQ(i + 1, rep->steps[i].round);
                         TEST_ASSERT_EQ(expCombo, rep->steps[i].combo);
                         sum += rep->steps[i].score;
