@@ -966,6 +966,111 @@ static void test_extension_auto_shuffle(void)
     controller_destroy(c);
 }
 
+/* ===== 拓展功能 05：特殊宝石组合（controller 侧） ===== */
+static void test_extension_special_combo(void)
+{
+    LevelConfig lv = { "组合", 1000000, 10, 7u };
+    GameController* c;
+    BoardModel* b;
+    BoardState before;
+    HudState h0, h1, h2;
+    const TurnReport* rep;
+    Pos a = { 3, 3 };
+    Pos b2 = { 3, 4 };
+    Pos ha = { -1, -1 };
+    Pos hb = { -1, -1 };
+    Gem g;
+
+    c = controller_create(&lv, 1);
+    TEST_ASSERT(c != NULL);
+    if (c == NULL) return;
+    ctrl_set_board(c, kNoMatchBoard);
+    b = (BoardModel*)controller_board(c);
+    /* 斜纹盘面没有普通三连；把 (3,3)、(3,4) 放成行宝石 + 炸弹，颜色保持原样 */
+    g = *board_at(b, 3, 3); g.special = SPECIAL_LINE_H; board_set(b, a, g);
+    g = *board_at(b, 3, 4); g.special = SPECIAL_BOMB; board_set(b, b2, g);
+
+    h0 = controller_hud(c);
+    before = board_snapshot(controller_board(c));
+    TEST_ASSERT_EQ(1, controller_hint(c, &ha, &hb));
+    TEST_ASSERT_EQ(3, ha.r);
+    TEST_ASSERT_EQ(3, ha.c);
+    TEST_ASSERT_EQ(3, hb.r);
+    TEST_ASSERT_EQ(4, hb.c);
+
+    /* 组合交换合法：不构成普通三连也执行 */
+    TEST_ASSERT_EQ(1, controller_try_swap(c, a, b2));
+    h1 = controller_hud(c);
+    TEST_ASSERT_EQ(PHASE_ANIMATING, h1.phase);
+    TEST_ASSERT(h1.score > h0.score);
+    TEST_ASSERT_EQ(h0.movesLeft - 1, h1.movesLeft);
+    rep = controller_last_report(c);
+    TEST_ASSERT(rep != NULL);
+    TEST_ASSERT_EQ(TURN_DONE, rep->kind);
+    TEST_ASSERT_EQ(3, rep->a.r);
+    TEST_ASSERT_EQ(3, rep->a.c);
+    TEST_ASSERT_EQ(3, rep->b.r);
+    TEST_ASSERT_EQ(4, rep->b.c);
+    TEST_ASSERT_EQ(h1.score - h0.score, rep->gained);
+    TEST_ASSERT(rep->stepCount >= 1);
+    TEST_ASSERT_EQ(1, rep->steps[0].round);
+    TEST_ASSERT_EQ(0, rep->steps[0].spawnCount);
+    /* 线+炸弹：交换后炸弹在 (3,3)，第 1 轮清 3 行 + 3 列共 39 格、390 分 */
+    TEST_ASSERT_EQ(39, rep->steps[0].clearedCount);
+    TEST_ASSERT_EQ(390, rep->steps[0].score);
+    TEST_ASSERT(memcmp(&rep->boardBefore, &before, sizeof(BoardState)) == 0);
+    {
+        BoardState cur = board_snapshot(controller_board(c));
+        TEST_ASSERT(memcmp(&cur, &rep->steps[rep->stepCount - 1].after, sizeof(BoardState)) == 0);
+    }
+
+    /* 动画中再尝试交换无效，状态不变 */
+    TEST_ASSERT_EQ(0, controller_try_swap(c, ha, hb));
+    {
+        HudState hMid = controller_hud(c);
+        TEST_ASSERT_EQ(h1.score, hMid.score);
+        TEST_ASSERT_EQ(h1.movesLeft, hMid.movesLeft);
+        TEST_ASSERT_EQ(PHASE_ANIMATING, hMid.phase);
+    }
+
+    /* 播完动画回到空闲后撤销：棋盘、分数、步数恢复到交换前 */
+    controller_finish_animation(c);
+    TEST_ASSERT_EQ(PHASE_IDLE, controller_hud(c).phase);
+    controller_undo(c);
+    h2 = controller_hud(c);
+    TEST_ASSERT_EQ(PHASE_IDLE, h2.phase);
+    TEST_ASSERT_EQ(h0.score, h2.score);
+    TEST_ASSERT_EQ(h0.movesLeft, h2.movesLeft);
+    {
+        BoardState afterUndo = board_snapshot(controller_board(c));
+        TEST_ASSERT(memcmp(&before, &afterUndo, sizeof(BoardState)) == 0);
+    }
+
+    /* 彩虹 + 行宝石且不构成三连：不是组合，按非法交换处理 */
+    {
+        Pos p0 = { 0, 0 };
+        Pos p1 = { 0, 1 };
+        ctrl_set_board(c, kNoMatchBoard);
+        b = (BoardModel*)controller_board(c);
+        g = *board_at(b, 0, 0); g.special = SPECIAL_RAINBOW; board_set(b, p0, g);
+        g = *board_at(b, 0, 1); g.special = SPECIAL_LINE_H; board_set(b, p1, g);
+        h0 = controller_hud(c);
+        before = board_snapshot(controller_board(c));
+        TEST_ASSERT_EQ(0, controller_try_swap(c, p0, p1));
+        rep = controller_last_report(c);
+        TEST_ASSERT_EQ(TURN_INVALID_SWAP, rep->kind);
+        h1 = controller_hud(c);
+        TEST_ASSERT_EQ(h0.score, h1.score);
+        TEST_ASSERT_EQ(h0.movesLeft, h1.movesLeft);
+        TEST_ASSERT_EQ(PHASE_IDLE, h1.phase);
+        {
+            BoardState cur = board_snapshot(controller_board(c));
+            TEST_ASSERT(memcmp(&before, &cur, sizeof(BoardState)) == 0);
+        }
+    }
+    controller_destroy(c);
+}
+
 void run_controller_tests(void)
 {
     test_invalid_swap();
@@ -984,4 +1089,5 @@ void run_controller_tests(void)
     test_extension_rainbow_swap_controller();
     test_extension_rainbow_linkage();
     test_extension_auto_shuffle();
+    test_extension_special_combo();
 }

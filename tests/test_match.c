@@ -517,6 +517,557 @@ static void test_rainbow_linkage(void) {
 	check_cascade_steps(&b, &cr);
 }
 
+//===== 拓展功能 05：特殊宝石组合 =====
+
+//当前棋盘是否与快照逐格一致
+static int state_equals(const BoardModel* b, BoardState expected) {
+	BoardState cur = board_snapshot(b);
+	return memcmp(&cur, &expected, sizeof(BoardState)) == 0;
+}
+
+//快照里没有空格返回1
+static int state_has_no_empty(BoardState s) {
+	for (int r = 0; r < BOARD_ROWS; r++) {
+		for (int c = 0; c < BOARD_COLS; c++) {
+			if (s.cells[r][c].color == GEM_EMPTY) {
+				return 0;
+			}
+		}
+	}
+	return 1;
+}
+
+//组合判定：只认相邻的两颗行/列/炸弹宝石，不含彩虹、普通、不相邻、斜角、同一格、越界
+static void test_special_combo_pair(void) {
+	BoardModel b;
+	CellSpec specs[] = {
+		{4, 3, 3, SPECIAL_LINE_H},
+		{4, 4, 2, SPECIAL_LINE_V},
+		{4, 5, 3, SPECIAL_BOMB},
+		{4, 6, 2, SPECIAL_RAINBOW},
+		{4, 7, 3, SPECIAL_NONE}
+	};
+	Pos p43 = { 4, 3 };
+	Pos p44 = { 4, 4 };
+	Pos p45 = { 4, 5 };
+	Pos p46 = { 4, 6 };
+	Pos p47 = { 4, 7 };
+	Pos diag = { 5, 4 };
+	Pos outOf = { -1, 0 };
+	BoardState before;
+	match_load_board(&b, specs, 5);
+	b.rng = 123u;
+	before = board_snapshot(&b);
+	TEST_ASSERT_EQ(1, match_is_special_combo(&b, p43, p44));
+	TEST_ASSERT_EQ(1, match_is_special_combo(&b, p44, p45));
+	TEST_ASSERT_EQ(0, match_is_special_combo(&b, p43, p45));
+	TEST_ASSERT_EQ(1, match_is_special_combo(&b, p45, p44));
+	TEST_ASSERT_EQ(0, match_is_special_combo(&b, p45, p46));
+	TEST_ASSERT_EQ(0, match_is_special_combo(&b, p46, p47));
+	TEST_ASSERT_EQ(0, match_is_special_combo(&b, p43, p47));
+	TEST_ASSERT_EQ(0, match_is_special_combo(&b, p43, diag));
+	TEST_ASSERT_EQ(0, match_is_special_combo(&b, p43, p43));
+	TEST_ASSERT_EQ(0, match_is_special_combo(&b, p43, outOf));
+	{
+		Pos far = { 0, 0 };
+		TEST_ASSERT_EQ(0, match_is_special_combo(&b, p43, far));
+	}
+	TEST_ASSERT_EQ(0, match_is_special_combo(NULL, p43, p44));
+	TEST_ASSERT(state_equals(&b, before));
+	TEST_ASSERT_EQ(123u, b.rng);
+}
+
+//线+线：清 a 行并 b2 列；第一轮150分，未二次扩散，确定性可复现
+static void test_special_combo_line_line(void) {
+	BoardModel b;
+	BoardModel copy;
+	CascadeResult cr;
+	MatchResult mr;
+	BoardModel expect;
+	BoardState beforeSwap;
+	CellSpec specs[] = {
+		{2, 3, 3, SPECIAL_LINE_H},
+		{2, 4, 2, SPECIAL_LINE_V}
+	};
+	Pos a = { 2, 3 };
+	Pos b2 = { 2, 4 };
+	match_load_board(&b, specs, 2);
+	match_find(&b, &mr);
+	TEST_ASSERT_EQ(0, mr.groupCount);
+	b.rng = 20261221u;
+	expect = b;
+	board_swap(&expect, a, b2);
+	beforeSwap = board_snapshot(&expect);
+	copy = b;
+	match_resolve_special_combo(&b, a, b2, &cr);
+	TEST_ASSERT(cr.stepCount >= 1);
+	TEST_ASSERT_EQ(1, cr.steps[0].round);
+	TEST_ASSERT_EQ(1, cr.steps[0].combo);
+	TEST_ASSERT_EQ(15, cr.steps[0].clearedCount);
+	TEST_ASSERT_EQ(150, cr.steps[0].score);
+	TEST_ASSERT_EQ(0, cr.steps[0].spawnCount);
+	TEST_ASSERT(cells_sorted(cr.steps[0].cleared, cr.steps[0].clearedCount));
+	TEST_ASSERT(memcmp(&beforeSwap, &cr.steps[0].before, sizeof(BoardState)) == 0);
+	TEST_ASSERT(pos_index(cr.steps[0].cleared, cr.steps[0].clearedCount, 2, 3) >= 0);
+	TEST_ASSERT(pos_index(cr.steps[0].cleared, cr.steps[0].clearedCount, 2, 4) >= 0);
+	TEST_ASSERT(pos_index(cr.steps[0].cleared, cr.steps[0].clearedCount, 2, 0) >= 0);
+	TEST_ASSERT(pos_index(cr.steps[0].cleared, cr.steps[0].clearedCount, 7, 4) >= 0);
+	TEST_ASSERT(pos_index(cr.steps[0].cleared, cr.steps[0].clearedCount, 3, 3) < 0);
+	TEST_ASSERT(state_has_no_empty(cr.steps[0].after));
+	check_cascade_steps(&b, &cr);
+
+	{
+		CascadeResult cr2;
+		match_resolve_special_combo(&copy, a, b2, &cr2);
+		TEST_ASSERT_EQ(cr.stepCount, cr2.stepCount);
+		TEST_ASSERT_EQ(cr.totalScore, cr2.totalScore);
+		BoardState s1 = board_snapshot(&b);
+		BoardState s2 = board_snapshot(&copy);
+		TEST_ASSERT(memcmp(&s1, &s2, sizeof(BoardState)) == 0);
+		TEST_ASSERT(memcmp(&s1, &cr.steps[cr.stepCount - 1].after, sizeof(BoardState)) == 0);
+	}
+}
+
+//线+炸弹：以交换后炸弹所在格为中心清 3 整行 + 3 整列（39格）；炸弹原来在 a 或 b2 都按实际位置
+static void test_special_combo_line_bomb(void) {
+	BoardModel b;
+	CascadeResult cr;
+	// 炸弹交换后在 a=(3,3)
+	CellSpec specs1[] = {
+		{3, 3, 2, SPECIAL_LINE_H},
+		{3, 4, 3, SPECIAL_BOMB}
+	};
+	Pos a = { 3, 3 };
+	Pos b2 = { 3, 4 };
+	match_load_board(&b, specs1, 2);
+	b.rng = 321u;
+	match_resolve_special_combo(&b, a, b2, &cr);
+	TEST_ASSERT_EQ(39, cr.steps[0].clearedCount);
+	TEST_ASSERT_EQ(390, cr.steps[0].score);
+	TEST_ASSERT(cells_sorted(cr.steps[0].cleared, cr.steps[0].clearedCount));
+	TEST_ASSERT(pos_index(cr.steps[0].cleared, cr.steps[0].clearedCount, 3, 3) >= 0);
+	TEST_ASSERT(pos_index(cr.steps[0].cleared, cr.steps[0].clearedCount, 3, 4) >= 0);
+	TEST_ASSERT(pos_index(cr.steps[0].cleared, cr.steps[0].clearedCount, 2, 0) >= 0);
+	TEST_ASSERT(pos_index(cr.steps[0].cleared, cr.steps[0].clearedCount, 4, 7) >= 0);
+	TEST_ASSERT(pos_index(cr.steps[0].cleared, cr.steps[0].clearedCount, 0, 2) >= 0);
+	TEST_ASSERT(pos_index(cr.steps[0].cleared, cr.steps[0].clearedCount, 7, 4) >= 0);
+	TEST_ASSERT(pos_index(cr.steps[0].cleared, cr.steps[0].clearedCount, 1, 1) < 0);
+	TEST_ASSERT(pos_index(cr.steps[0].cleared, cr.steps[0].clearedCount, 5, 5) < 0);
+	check_cascade_steps(&b, &cr);
+
+	// 炸弹交换后在 b2=(4,3)：中心随炸弹走
+	{
+		CellSpec specs2[] = {
+			{3, 3, 2, SPECIAL_BOMB},
+			{4, 3, 3, SPECIAL_LINE_V}
+		};
+		Pos a2 = { 3, 3 };
+		Pos b22 = { 4, 3 };
+		match_load_board(&b, specs2, 2);
+		b.rng = 322u;
+		match_resolve_special_combo(&b, a2, b22, &cr);
+		TEST_ASSERT_EQ(39, cr.steps[0].clearedCount);
+		TEST_ASSERT(pos_index(cr.steps[0].cleared, cr.steps[0].clearedCount, 5, 0) >= 0);
+		TEST_ASSERT(pos_index(cr.steps[0].cleared, cr.steps[0].clearedCount, 0, 2) >= 0);
+		TEST_ASSERT(pos_index(cr.steps[0].cleared, cr.steps[0].clearedCount, 2, 0) < 0);
+		TEST_ASSERT(pos_index(cr.steps[0].cleared, cr.steps[0].clearedCount, 6, 5) < 0);
+		check_cascade_steps(&b, &cr);
+	}
+
+	// 角落：中心 (0,0)，只有 2 行 + 2 列，共 28 格
+	{
+		CellSpec specs3[] = {
+			{0, 0, 2, SPECIAL_LINE_H},
+			{0, 1, 3, SPECIAL_BOMB}
+		};
+		Pos a3 = { 0, 0 };
+		Pos b23 = { 0, 1 };
+		match_load_board(&b, specs3, 2);
+		b.rng = 323u;
+		match_resolve_special_combo(&b, a3, b23, &cr);
+		TEST_ASSERT_EQ(28, cr.steps[0].clearedCount);
+		TEST_ASSERT(pos_index(cr.steps[0].cleared, cr.steps[0].clearedCount, 1, 7) >= 0);
+		TEST_ASSERT(pos_index(cr.steps[0].cleared, cr.steps[0].clearedCount, 7, 1) >= 0);
+		TEST_ASSERT(pos_index(cr.steps[0].cleared, cr.steps[0].clearedCount, 2, 2) < 0);
+		TEST_ASSERT(pos_index(cr.steps[0].cleared, cr.steps[0].clearedCount, 7, 7) < 0);
+		check_cascade_steps(&b, &cr);
+	}
+}
+
+//炸弹+炸弹：以 a 为中心清 5×5（25格），两颗炸弹不各自扩散；角落只清 3×3
+static void test_special_combo_bomb_bomb(void) {
+	BoardModel b;
+	CascadeResult cr;
+	CellSpec specs[] = {
+		{4, 4, 2, SPECIAL_BOMB},
+		{4, 5, 3, SPECIAL_BOMB}
+	};
+	Pos a = { 4, 4 };
+	Pos b2 = { 4, 5 };
+	match_load_board(&b, specs, 2);
+	b.rng = 444u;
+	match_resolve_special_combo(&b, a, b2, &cr);
+	TEST_ASSERT_EQ(25, cr.steps[0].clearedCount);
+	TEST_ASSERT_EQ(250, cr.steps[0].score);
+	TEST_ASSERT(cells_sorted(cr.steps[0].cleared, cr.steps[0].clearedCount));
+	TEST_ASSERT(pos_index(cr.steps[0].cleared, cr.steps[0].clearedCount, 2, 2) >= 0);
+	TEST_ASSERT(pos_index(cr.steps[0].cleared, cr.steps[0].clearedCount, 6, 6) >= 0);
+	TEST_ASSERT(pos_index(cr.steps[0].cleared, cr.steps[0].clearedCount, 4, 4) >= 0);
+	TEST_ASSERT(pos_index(cr.steps[0].cleared, cr.steps[0].clearedCount, 4, 5) >= 0);
+	TEST_ASSERT(pos_index(cr.steps[0].cleared, cr.steps[0].clearedCount, 1, 4) < 0);
+	TEST_ASSERT(pos_index(cr.steps[0].cleared, cr.steps[0].clearedCount, 4, 1) < 0);
+	TEST_ASSERT(pos_index(cr.steps[0].cleared, cr.steps[0].clearedCount, 7, 7) < 0);
+	check_cascade_steps(&b, &cr);
+
+	{
+		CellSpec corner[] = {
+			{0, 0, 2, SPECIAL_BOMB},
+			{0, 1, 3, SPECIAL_BOMB}
+		};
+		Pos a2 = { 0, 0 };
+		Pos b22 = { 0, 1 };
+		match_load_board(&b, corner, 2);
+		b.rng = 445u;
+		match_resolve_special_combo(&b, a2, b22, &cr);
+		TEST_ASSERT_EQ(9, cr.steps[0].clearedCount);
+		TEST_ASSERT(pos_index(cr.steps[0].cleared, cr.steps[0].clearedCount, 2, 2) >= 0);
+		TEST_ASSERT(pos_index(cr.steps[0].cleared, cr.steps[0].clearedCount, 0, 3) < 0);
+		TEST_ASSERT(pos_index(cr.steps[0].cleared, cr.steps[0].clearedCount, 3, 0) < 0);
+		check_cascade_steps(&b, &cr);
+	}
+}
+
+//组合波及其他特殊宝石：炸弹按3×3扩散；同时波及彩虹与炸弹时走彩虹联动（彩虹清5×5、炸弹转普通保留）
+static void test_special_combo_spread_and_linkage(void) {
+	BoardModel b;
+	CascadeResult cr;
+	// 线+线十字（第4行 ∪ 第1列）波及 (4,5) 的炸弹：3×3 额外清 6 格，共 21 格
+	{
+		CellSpec specs[] = {
+			{4, 0, 2, SPECIAL_LINE_H},
+			{4, 1, 3, SPECIAL_LINE_V},
+			{4, 5, 3, SPECIAL_BOMB}
+		};
+		Pos a = { 4, 0 };
+		Pos b2 = { 4, 1 };
+		match_load_board(&b, specs, 3);
+		b.rng = 555u;
+		match_resolve_special_combo(&b, a, b2, &cr);
+		TEST_ASSERT_EQ(21, cr.steps[0].clearedCount);
+		TEST_ASSERT_EQ(210, cr.steps[0].score);
+		TEST_ASSERT(pos_index(cr.steps[0].cleared, cr.steps[0].clearedCount, 3, 4) >= 0);
+		TEST_ASSERT(pos_index(cr.steps[0].cleared, cr.steps[0].clearedCount, 5, 6) >= 0);
+		TEST_ASSERT(pos_index(cr.steps[0].cleared, cr.steps[0].clearedCount, 2, 5) < 0);
+		check_cascade_steps(&b, &cr);
+	}
+
+	// 联动：十字波及 (4,5) 彩虹与 (4,6) 炸弹
+	{
+		CellSpec specs[] = {
+			{4, 0, 2, SPECIAL_LINE_H},
+			{4, 1, 3, SPECIAL_LINE_V},
+			{4, 5, 3, SPECIAL_RAINBOW},
+			{4, 6, 2, SPECIAL_BOMB}
+		};
+		Pos a = { 4, 0 };
+		Pos b2 = { 4, 1 };
+		match_load_board(&b, specs, 4);
+		b.rng = 555u;
+		match_resolve_special_combo(&b, a, b2, &cr);
+		TEST_ASSERT_EQ(34, cr.steps[0].clearedCount);
+		TEST_ASSERT_EQ(340, cr.steps[0].score);
+		TEST_ASSERT(pos_index(cr.steps[0].cleared, cr.steps[0].clearedCount, 4, 6) < 0);
+		TEST_ASSERT(pos_index(cr.steps[0].cleared, cr.steps[0].clearedCount, 4, 5) >= 0);
+		TEST_ASSERT(pos_index(cr.steps[0].cleared, cr.steps[0].clearedCount, 2, 3) >= 0);
+		TEST_ASSERT(pos_index(cr.steps[0].cleared, cr.steps[0].clearedCount, 6, 7) >= 0);
+		TEST_ASSERT(pos_index(cr.steps[0].cleared, cr.steps[0].clearedCount, 2, 2) < 0);
+		// 炸弹 (4,6) 转为随机颜色普通宝石并保留；下落压实后在第6行第6列
+		uint32_t rng = 555u * 1664525u + 1013904223u;
+		TEST_ASSERT_EQ(SPECIAL_NONE, cr.steps[0].after.cells[6][6].special);
+		TEST_ASSERT_EQ((int)((rng >> 16) % 5u), cr.steps[0].after.cells[6][6].color);
+		check_cascade_steps(&b, &cr);
+	}
+}
+
+//参数不满足（含彩虹/不相邻）不改棋盘、不动rng、输出清零；out为NULL安全
+static void test_special_combo_invalid(void) {
+	BoardModel b;
+	CascadeResult cr;
+	BoardState before;
+	CellSpec specs[] = {
+		{2, 2, 2, SPECIAL_LINE_H},
+		{2, 3, 3, SPECIAL_RAINBOW}
+	};
+	Pos a = { 2, 2 };
+	Pos b2 = { 2, 3 };
+	Pos far = { 6, 6 };
+	match_load_board(&b, specs, 2);
+	b.rng = 777u;
+	before = board_snapshot(&b);
+	cr.stepCount = 99;
+	cr.totalScore = 99;
+	match_resolve_special_combo(&b, a, b2, &cr);
+	TEST_ASSERT_EQ(0, cr.stepCount);
+	TEST_ASSERT_EQ(0, cr.totalScore);
+	TEST_ASSERT(state_equals(&b, before));
+	TEST_ASSERT_EQ(777u, b.rng);
+
+	cr.stepCount = 99;
+	cr.totalScore = 99;
+	match_resolve_special_combo(&b, a, far, &cr);
+	TEST_ASSERT_EQ(0, cr.stepCount);
+	TEST_ASSERT_EQ(0, cr.totalScore);
+	TEST_ASSERT(state_equals(&b, before));
+	TEST_ASSERT_EQ(777u, b.rng);
+
+	match_resolve_special_combo(&b, a, b2, NULL);
+	match_resolve_special_combo(NULL, a, b2, &cr);
+	TEST_ASSERT_EQ(0, cr.stepCount);
+	TEST_ASSERT_EQ(0, cr.totalScore);
+	TEST_ASSERT(state_equals(&b, before));
+	TEST_ASSERT_EQ(777u, b.rng);
+}
+
+//提示：无普通三连时返回组合对；扫描顺序里双彩虹优先、普通提示在前时先返回普通提示；只读
+static void test_special_combo_hint(void) {
+	BoardModel b;
+	MatchResult mr;
+	BoardState before;
+	Pos outA = { -1, -1 };
+	Pos outB = { -1, -1 };
+	Gem g;
+	Pos p;
+	uint32_t rngBefore;
+
+	// 1) 只有组合对
+	match_load_no_hint_board(&b);
+	g.color = 0; g.special = SPECIAL_LINE_H; p.r = 3; p.c = 3; board_set(&b, p, g);
+	g.color = 1; g.special = SPECIAL_BOMB;   p.r = 3; p.c = 4; board_set(&b, p, g);
+	match_find(&b, &mr);
+	TEST_ASSERT_EQ(0, mr.groupCount);
+	b.rng = 888u;
+	before = board_snapshot(&b);
+	rngBefore = b.rng;
+	TEST_ASSERT_EQ(1, match_find_hint(&b, &outA, &outB));
+	TEST_ASSERT_EQ(3, outA.r);
+	TEST_ASSERT_EQ(3, outA.c);
+	TEST_ASSERT_EQ(3, outB.r);
+	TEST_ASSERT_EQ(4, outB.c);
+	TEST_ASSERT(state_equals(&b, before));
+	TEST_ASSERT_EQ(rngBefore, b.rng);
+
+	// 2) 普通提示对 (0,1)-(1,1) 在扫描顺序上早于 (2,2)-(2,3) 的组合对
+	match_load_no_hint_board(&b);
+	g.color = 2; g.special = SPECIAL_NONE; p.r = 0; p.c = 0; board_set(&b, p, g);
+	g.color = 0; g.special = SPECIAL_NONE; p.r = 0; p.c = 1; board_set(&b, p, g);
+	g.color = 1; g.special = SPECIAL_LINE_H; p.r = 2; p.c = 2; board_set(&b, p, g);
+	g.color = 2; g.special = SPECIAL_LINE_V; p.r = 2; p.c = 3; board_set(&b, p, g);
+	match_find(&b, &mr);
+	TEST_ASSERT_EQ(0, mr.groupCount);
+	outA.r = -1; outA.c = -1; outB.r = -1; outB.c = -1;
+	TEST_ASSERT_EQ(1, match_find_hint(&b, &outA, &outB));
+	TEST_ASSERT_EQ(0, outA.r);
+	TEST_ASSERT_EQ(1, outA.c);
+	TEST_ASSERT_EQ(1, outB.r);
+	TEST_ASSERT_EQ(1, outB.c);
+
+	// 3) 双彩虹在更早位置时优先返回双彩虹
+	match_load_no_hint_board(&b);
+	g.color = 0; g.special = SPECIAL_RAINBOW; p.r = 0; p.c = 0; board_set(&b, p, g);
+	g.color = 1; g.special = SPECIAL_RAINBOW; p.r = 0; p.c = 1; board_set(&b, p, g);
+	g.color = 1; g.special = SPECIAL_LINE_H; p.r = 2; p.c = 2; board_set(&b, p, g);
+	g.color = 2; g.special = SPECIAL_LINE_V; p.r = 2; p.c = 3; board_set(&b, p, g);
+	outA.r = -1; outA.c = -1; outB.r = -1; outB.c = -1;
+	TEST_ASSERT_EQ(1, match_find_hint(&b, &outA, &outB));
+	TEST_ASSERT_EQ(0, outA.r);
+	TEST_ASSERT_EQ(0, outA.c);
+	TEST_ASSERT_EQ(0, outB.r);
+	TEST_ASSERT_EQ(1, outB.c);
+}
+
+//特殊宝石组合：match_is_special_combo只认相邻的两颗行/列/炸弹（不含彩虹）
+static void test_special_combo_validation(void) {
+	BoardModel b;
+	BoardState before, after;
+	CellSpec specs[] = {
+		{2, 2, GEM_RED, SPECIAL_LINE_H},
+		{2, 3, GEM_BLUE, SPECIAL_LINE_V},
+		{4, 4, GEM_GREEN, SPECIAL_BOMB},
+		{4, 5, GEM_RED, SPECIAL_BOMB},
+		{6, 1, GEM_RED, SPECIAL_LINE_H},
+		{6, 2, GEM_RED, SPECIAL_RAINBOW},
+		{1, 4, GEM_RED, SPECIAL_LINE_H},
+		{1, 5, GEM_BLUE, SPECIAL_BOMB}
+	};
+	Pos p22 = { 2, 2 }, p23 = { 2, 3 };
+	Pos p44 = { 4, 4 }, p45 = { 4, 5 };
+	Pos p61 = { 6, 1 }, p62 = { 6, 2 };
+	Pos p14 = { 1, 4 }, p15 = { 1, 5 };
+	Pos outOf = { -1, 0 };
+	match_load_board(&b, specs, 8);
+	b.rng = 123u;
+	before = board_snapshot(&b);
+	uint32_t rngBefore = b.rng;
+	TEST_ASSERT_EQ(1, match_is_special_combo(&b, p22, p23));	//线+线
+	TEST_ASSERT_EQ(1, match_is_special_combo(&b, p44, p45));	//炸弹+炸弹
+	TEST_ASSERT_EQ(1, match_is_special_combo(&b, p14, p15));	//线+炸弹
+	TEST_ASSERT_EQ(0, match_is_special_combo(&b, p22, p44));	//不相邻
+	TEST_ASSERT_EQ(0, match_is_special_combo(&b, p61, p62));	//彩虹不算组合
+	TEST_ASSERT_EQ(0, match_is_special_combo(&b, p22, outOf));	//越界
+	after = board_snapshot(&b);
+	TEST_ASSERT(memcmp(&before, &after, sizeof(BoardState)) == 0);
+	TEST_ASSERT_EQ(rngBefore, b.rng);
+}
+
+//线+线组合：交换后清 a 格整行 + b 格整列，共 15 格
+static void test_special_combo_line_line_alt(void) {
+	BoardModel b;
+	CascadeResult cr;
+	CellSpec specs[] = {
+		{3, 2, GEM_RED, SPECIAL_LINE_H},
+		{3, 3, GEM_BLUE, SPECIAL_LINE_V}
+	};
+	Pos a = { 3, 2 };
+	Pos b2 = { 3, 3 };
+	match_load_board(&b, specs, 2);
+	b.rng = 1234u;
+	match_resolve_special_combo(&b, a, b2, &cr);
+	TEST_ASSERT(cr.stepCount >= 1);
+	TEST_ASSERT_EQ(1, cr.steps[0].round);
+	TEST_ASSERT_EQ(15, cr.steps[0].clearedCount);
+	TEST_ASSERT_EQ(150, cr.steps[0].score);
+	TEST_ASSERT_EQ(SPECIAL_LINE_V, cr.steps[0].before.cells[a.r][a.c].special);	//交换后a格是原来的列宝石
+	for (int c = 0; c < BOARD_COLS; c++) {
+		TEST_ASSERT(pos_index(cr.steps[0].cleared, 15, 3, c) >= 0);
+	}
+	for (int r = 0; r < BOARD_ROWS; r++) {
+		TEST_ASSERT(pos_index(cr.steps[0].cleared, 15, r, 3) >= 0);
+	}
+	check_cascade_steps(&b, &cr);
+}
+
+//线+炸弹组合：以交换后炸弹所在格为中心清 3 行 + 3 列，共 39 格
+static void test_special_combo_line_bomb_alt(void) {
+	BoardModel b;
+	CascadeResult cr;
+	CellSpec specs[] = {
+		{4, 4, GEM_RED, SPECIAL_LINE_V},
+		{4, 5, GEM_BLUE, SPECIAL_BOMB}
+	};
+	Pos a = { 4, 4 };
+	Pos b2 = { 4, 5 };
+	match_load_board(&b, specs, 2);
+	b.rng = 222u;
+	match_resolve_special_combo(&b, a, b2, &cr);
+	TEST_ASSERT(cr.stepCount >= 1);
+	TEST_ASSERT_EQ(39, cr.steps[0].clearedCount);
+	TEST_ASSERT_EQ(390, cr.steps[0].score);
+	TEST_ASSERT(pos_index(cr.steps[0].cleared, 39, 3, 3) >= 0);
+	TEST_ASSERT(pos_index(cr.steps[0].cleared, 39, 5, 6) >= 0);
+	TEST_ASSERT(pos_index(cr.steps[0].cleared, 39, 4, 2) >= 0);
+	TEST_ASSERT(pos_index(cr.steps[0].cleared, 39, 2, 2) < 0);
+	check_cascade_steps(&b, &cr);
+}
+
+//炸弹+炸弹组合：以交换后 a 格为中心清 5×5（角落裁剪），共 25 格
+static void test_special_combo_bomb_bomb_alt(void) {
+	BoardModel b;
+	CascadeResult cr;
+	CellSpec specs[] = {
+		{2, 2, GEM_RED, SPECIAL_BOMB},
+		{2, 3, GEM_BLUE, SPECIAL_BOMB}
+	};
+	Pos a = { 2, 2 };
+	Pos b2 = { 2, 3 };
+	match_load_board(&b, specs, 2);
+	b.rng = 333u;
+	match_resolve_special_combo(&b, a, b2, &cr);
+	TEST_ASSERT(cr.stepCount >= 1);
+	TEST_ASSERT_EQ(25, cr.steps[0].clearedCount);
+	TEST_ASSERT_EQ(250, cr.steps[0].score);
+	TEST_ASSERT(pos_index(cr.steps[0].cleared, 25, 0, 0) >= 0);
+	TEST_ASSERT(pos_index(cr.steps[0].cleared, 25, 4, 4) >= 0);
+	TEST_ASSERT(pos_index(cr.steps[0].cleared, 25, 5, 5) < 0);
+	check_cascade_steps(&b, &cr);
+}
+
+//组合第1轮波及到的其他特殊宝石照常触发：线+线清到一颗炸弹，多清 3×3
+static void test_special_combo_hits_bomb(void) {
+	BoardModel b;
+	CascadeResult cr;
+	CellSpec specs[] = {
+		{3, 2, GEM_RED, SPECIAL_LINE_H},
+		{3, 3, GEM_BLUE, SPECIAL_LINE_V},
+		{3, 5, GEM_GREEN, SPECIAL_BOMB}
+	};
+	Pos a = { 3, 2 };
+	Pos b2 = { 3, 3 };
+	match_load_board(&b, specs, 3);
+	b.rng = 444u;
+	match_resolve_special_combo(&b, a, b2, &cr);
+	TEST_ASSERT(cr.stepCount >= 1);
+	TEST_ASSERT_EQ(21, cr.steps[0].clearedCount);
+	TEST_ASSERT_EQ(210, cr.steps[0].score);
+	TEST_ASSERT(pos_index(cr.steps[0].cleared, 21, 2, 6) >= 0);
+	TEST_ASSERT(pos_index(cr.steps[0].cleared, 21, 4, 4) >= 0);
+	check_cascade_steps(&b, &cr);
+}
+
+//组合第1轮波及彩虹+行宝石：走彩虹联动，行宝石转普通宝石保留、不计入清除
+static void test_special_combo_rainbow_linkage(void) {
+	BoardModel b;
+	CascadeResult cr;
+	CellSpec specs[] = {
+		{3, 2, GEM_RED, SPECIAL_LINE_H},
+		{3, 3, GEM_BLUE, SPECIAL_LINE_V},
+		{3, 5, GEM_RED, SPECIAL_RAINBOW},
+		{3, 6, GEM_BLUE, SPECIAL_LINE_H}
+	};
+	Pos a = { 3, 2 };
+	Pos b2 = { 3, 3 };
+	match_load_board(&b, specs, 4);
+	b.rng = 555u;
+	match_resolve_special_combo(&b, a, b2, &cr);
+	TEST_ASSERT(cr.stepCount >= 1);
+	TEST_ASSERT_EQ(30, cr.steps[0].clearedCount);
+	TEST_ASSERT(pos_index(cr.steps[0].cleared, cr.steps[0].clearedCount, 3, 6) < 0);	//被联动转成普通宝石保留了
+	TEST_ASSERT(pos_index(cr.steps[0].cleared, cr.steps[0].clearedCount, 3, 5) >= 0);
+	TEST_ASSERT(pos_index(cr.steps[0].cleared, cr.steps[0].clearedCount, 1, 3) >= 0);
+	TEST_ASSERT_EQ(SPECIAL_LINE_H, cr.steps[0].before.cells[3][6].special);
+	check_cascade_steps(&b, &cr);
+}
+
+//非法组合：不动棋盘，输出清零
+static void test_special_combo_invalid_alt(void) {
+	BoardModel b;
+	BoardState before, after;
+	CascadeResult cr;
+	CellSpec specs[] = {
+		{2, 2, GEM_RED, SPECIAL_LINE_H},
+		{2, 3, GEM_BLUE, SPECIAL_BOMB},
+		{5, 5, GEM_RED, SPECIAL_RAINBOW}
+	};
+	Pos a = { 2, 2 };
+	Pos b2 = { 2, 3 };
+	Pos far = { 5, 5 };
+	match_load_board(&b, specs, 3);
+	b.rng = 777u;
+	before = board_snapshot(&b);
+	cr.stepCount = 99;
+	cr.totalScore = 99;
+	match_resolve_special_combo(&b, a, far, &cr);	//不相邻
+	TEST_ASSERT_EQ(0, cr.stepCount);
+	TEST_ASSERT_EQ(0, cr.totalScore);
+	after = board_snapshot(&b);
+	TEST_ASSERT(memcmp(&before, &after, sizeof(BoardState)) == 0);
+	TEST_ASSERT_EQ(777u, b.rng);
+
+	match_resolve_special_combo(&b, a, b2, &cr);	//合法调用：线+炸弹
+	TEST_ASSERT(cr.stepCount >= 1);
+	TEST_ASSERT_EQ(39, cr.steps[0].clearedCount);
+	check_cascade_steps(&b, &cr);
+}
+
 void run_match_tests(void) {
 	test_horizontal_three();
 	test_vertical_three();
@@ -537,4 +1088,18 @@ void run_match_tests(void) {
 	test_rainbow_linkage();
 	test_hint_solution();
 	test_hint_no_solution();
+	test_special_combo_pair();
+	test_special_combo_line_line();
+	test_special_combo_line_bomb();
+	test_special_combo_bomb_bomb();
+	test_special_combo_spread_and_linkage();
+	test_special_combo_invalid();
+	test_special_combo_hint();
+	test_special_combo_validation();
+	test_special_combo_line_line_alt();
+	test_special_combo_line_bomb_alt();
+	test_special_combo_bomb_bomb_alt();
+	test_special_combo_hits_bomb();
+	test_special_combo_rainbow_linkage();
+	test_special_combo_invalid_alt();
 }
