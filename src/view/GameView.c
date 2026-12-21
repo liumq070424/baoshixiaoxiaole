@@ -276,10 +276,12 @@ struct GameView {
 
     /* 分数展示动画：按轮累加显示分数，得分飘字飞向左上角总分 */
     int animScoreShown;             /* 动画期间 HUD 实际显示的分数 */
+    int animGoalShown;              /* 动画期间 HUD 实际显示的收集进度（收集关） */
     int curStepScore;               /* 当前轮消除得分 */
+    int curStepGoalGain;            /* 当前轮消除新增的目标色宝石颗数（收集关） */
     double flyStartX;               /* 本轮得分飘字起点（棋盘坐标） */
     double flyStartY;
-    ULONGLONG scoreFlashUntil;      /* 总分金色闪烁截止时间 */
+    ULONGLONG scoreFlashUntil;      /* 总分/收集进度金色闪烁截止时间 */
 };
 
 /* ---------------- 小工具 ---------------- */
@@ -1190,10 +1192,19 @@ static void draw_overlay(GameView* v, HDC dc, const HudState* hud)
 
     if (clear) {
         wcopy(title, 32, L"过关！");
-        wcopy(sub, 128, L"得分 ");
-        wappend_int(sub, 128, hud->score);
-        wappend(sub, 128, L" / 目标 ");
-        wappend_int(sub, 128, hud->target);
+        if (hud->goalCount > 0) {
+            wcopy(sub, 128, L"收集 ");
+            wappend(sub, 128, goal_color_name(hud->goalColor));
+            wappend(sub, 128, L" ");
+            wappend_int(sub, 128, hud->goalCollected);
+            wappend(sub, 128, L" / ");
+            wappend_int(sub, 128, hud->goalCount);
+        } else {
+            wcopy(sub, 128, L"得分 ");
+            wappend_int(sub, 128, hud->score);
+            wappend(sub, 128, L" / 目标 ");
+            wappend_int(sub, 128, hud->target);
+        }
         btnLabel = is_last_level(v, hud) ? L"返回" : L"下一关";
         accent = RGB(66, 190, 120);
     } else {
@@ -1497,13 +1508,15 @@ static void draw_level_select(GameView* v, HDC dc)
 
 /* ---------------- 整帧渲染 ---------------- */
 
-/* 消除闪烁阶段的得分飘字：金色「+N」先出现在本轮消除位置，随后飞向左上角总分并缩小 */
+/* 消除闪烁阶段的得分飘字：金色「+N」先出现在本轮消除位置，随后飞向左上角总分并缩小；
+   收集目标关显示本轮消除的目标色宝石颗数，飞向左上角收集进度 */
 static void draw_score_fly(GameView* v, HDC dc)
 {
     ULONGLONG now, elapsed;
     double t, fly, tx, ty, cx, cy, scale;
     wchar_t buf[32];
     int fs;
+    int value;
     HFONT font;
     HGDIOBJ oldFont;
     RECT rc, rcShadow;
@@ -1512,7 +1525,17 @@ static void draw_score_fly(GameView* v, HDC dc)
     HudState hud;
 
     if (!v || v->animMode != ANIM_TURN || v->animStage != STAGE_CLEAR) return;
-    if (v->curStepScore <= 0) return;
+
+    hud = controller_hud(v->ctrl);
+    if (hud.goalCount > 0) {
+        value = v->curStepGoalGain;
+        tx = 252.0;                             /* 左上角收集进度文字位置 */
+    } else {
+        value = v->curStepScore;
+        tx = 230.0;                             /* 左上角总分文字位置 */
+    }
+    if (value <= 0) return;
+    ty = 31.0;
 
     now = GetTickCount64();
     elapsed = now - v->stageStart;
@@ -1524,10 +1547,6 @@ static void draw_score_fly(GameView* v, HDC dc)
         fly = fly * fly * (3.0 - 2.0 * fly);   /* 平滑起步与到达 */
     }
 
-    hud = controller_hud(v->ctrl);
-    tx = (hud.goalCount > 0) ? 252.0 : 230.0;   /* 左上角总分文字位置 */
-    ty = 31.0;
-
     cx = v->flyStartX + (tx - v->flyStartX) * fly;
     cy = v->flyStartY + (ty - v->flyStartY) * fly;
     scale = 1.0 - 0.55 * fly;                   /* 逐渐变小：1.0 → 0.45 */
@@ -1535,7 +1554,7 @@ static void draw_score_fly(GameView* v, HDC dc)
     if (fs < 16) fs = 16;
 
     wcopy(buf, 32, L"+");
-    wappend_int(buf, 32, v->curStepScore);
+    wappend_int(buf, 32, value);
 
     font = CreateFontW(-fs, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
                        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
@@ -1609,8 +1628,11 @@ static void view_render(GameView* v)
 
     hud = controller_hud(v->ctrl);
     if (v->animMode == ANIM_TURN) {
-        /* 动画期间按轮累加显示分数，等每轮金色得分飘字到达后再加入总分 */
+        /* 动画期间按轮累加显示分数 / 收集数，等每轮金色飘字到达后再计入对应 HUD 数值 */
         hud.score = v->animScoreShown;
+        if (hud.goalCount > 0) {
+            hud.goalCollected = v->animGoalShown;
+        }
     }
     if (v->hintValid && GetTickCount64() >= v->hintUntil) v->hintValid = 0;
     overlay = (hud.phase == PHASE_LEVEL_CLEAR || hud.phase == PHASE_GAME_OVER);
@@ -1686,6 +1708,20 @@ static void finish_view_animation(GameView* v)
     v->dirty = 1;
 }
 
+/* 收集目标关：统计某一轮 cleared 中与 goalColor 相同颜色的格数（仅用于显示动画） */
+static int view_count_step_goal(const CascadeStep* s, int goalColor)
+{
+    int i, count = 0;
+    for (i = 0; i < s->clearedCount; i++) {
+        Pos p = s->cleared[i];
+        if (board_in_bounds(p.r, p.c) &&
+            (int)s->before.cells[p.r][p.c].color == goalColor) {
+            count++;
+        }
+    }
+    return count;
+}
+
 static void load_anim_step(GameView* v)
 {
     const TurnReport* rep = controller_last_report(v->ctrl);
@@ -1706,18 +1742,27 @@ static void load_anim_step(GameView* v)
     }
     v->curCombo = s->combo;
 
-    /* 本轮得分与金色飘字起点：取本轮清除格的重心（无清除格时用棋盘中心） */
+    /* 本轮得分与金色飘字起点：
+       分数关取本轮清除格重心；收集关取本轮清除的紫色目标石重心 */
     v->curStepScore = s->score;
     {
+        HudState h = controller_hud(v->ctrl);
         double sumR = 0.0, sumC = 0.0;
-        int i;
+        int i, used = 0;
+        v->curStepGoalGain = (h.goalCount > 0) ? view_count_step_goal(s, h.goalColor) : 0;
         for (i = 0; i < v->curClearedCount; i++) {
-            sumR += v->curCleared[i].r;
-            sumC += v->curCleared[i].c;
+            Pos p = v->curCleared[i];
+            if (h.goalCount > 0 &&
+                (int)s->before.cells[p.r][p.c].color != h.goalColor) {
+                continue;
+            }
+            sumR += p.r;
+            sumC += p.c;
+            used++;
         }
-        if (v->curClearedCount > 0) {
-            v->flyStartX = BOARD_X + (sumC / (double)v->curClearedCount + 0.5) * CELL_SIZE;
-            v->flyStartY = BOARD_Y + (sumR / (double)v->curClearedCount + 0.5) * CELL_SIZE - 12.0;
+        if (used > 0) {
+            v->flyStartX = BOARD_X + (sumC / (double)used + 0.5) * CELL_SIZE;
+            v->flyStartY = BOARD_Y + (sumR / (double)used + 0.5) * CELL_SIZE - 12.0;
         } else {
             v->flyStartX = BOARD_X + BOARD_PIX / 2.0;
             v->flyStartY = BOARD_Y + BOARD_PIX / 2.0;
@@ -1745,11 +1790,21 @@ static void sync_report_from_controller(GameView* v)
     v->animStepCount = 0;
     v->animStage = STAGE_SWAP;
     v->stageStart = now;
-    /* 控制器已经一次性加了整回合总分；动画期间从回合前分数开始逐轮累加显示 */
+    /* 控制器已经一次性加了整回合总分/收集数；动画期间从回合前数值开始逐轮累加显示 */
     {
         HudState h = controller_hud(v->ctrl);
         v->animScoreShown = h.score - rep->gained;
         if (v->animScoreShown < 0) v->animScoreShown = 0;
+        if (h.goalCount > 0 && rep->kind == TURN_DONE) {
+            int i, totalGain = 0;
+            for (i = 0; i < rep->stepCount; i++) {
+                totalGain += view_count_step_goal(&rep->steps[i], h.goalColor);
+            }
+            v->animGoalShown = h.goalCollected - totalGain;
+            if (v->animGoalShown < 0) v->animGoalShown = 0;
+        } else {
+            v->animGoalShown = 0;
+        }
     }
     v->scoreFlashUntil = 0;
 
@@ -1798,9 +1853,17 @@ static int update_animation(GameView* v)
 
     if (v->animStage == STAGE_CLEAR) {
         if (now - v->stageStart >= (ULONGLONG)DUR_CLEAR) {
-            /* 金色得分飘字到达总分位置：本轮得分计入显示总分，总分金色闪烁 0.3s */
+            /* 金色飘字到达左上角：本轮得分/收集数计入显示值，对应 HUD 文字金色闪烁 0.3s */
+            HudState h = controller_hud(v->ctrl);
             v->animScoreShown += v->curStepScore;
-            v->scoreFlashUntil = now + 300;
+            if (h.goalCount > 0) {
+                if (v->curStepGoalGain > 0) {
+                    v->animGoalShown += v->curStepGoalGain;
+                    v->scoreFlashUntil = now + 300;
+                }
+            } else {
+                v->scoreFlashUntil = now + 300;
+            }
             v->animStage = STAGE_FALL;
             v->stageStart = now;
         }
