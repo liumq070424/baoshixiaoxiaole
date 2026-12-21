@@ -45,7 +45,7 @@
 
 /* 动画时长（毫秒） */
 #define DUR_SWAP          180
-#define DUR_CLEAR         280
+#define DUR_CLEAR         780   /* 消除前闪烁时长：原 280ms 加长 0.5s */
 #define DUR_FALL          340
 
 /* 按钮/悬停编号 */
@@ -56,7 +56,10 @@ enum {
     BTN_RESTART,
     BTN_OVERLAY,
     BTN_MENU_START,
+    BTN_MENU_RULES,
     BTN_MENU_EXIT,
+    BTN_RULES_BACK,
+    BTN_POPUP_START,
     BTN_SELECT_BACK,
     BTN_PAGE_PREV,
     BTN_PAGE_NEXT,
@@ -64,11 +67,12 @@ enum {
     BTN_LEVEL_BASE = 16     /* 关卡卡片：BTN_LEVEL_BASE + 关卡下标 */
 };
 
-/* 三个画面：主界面、选关、对局 */
+/* 画面：主界面、规则说明、选关、对局 */
 typedef enum {
     SCREEN_MENU = 0,
     SCREEN_LEVEL_SELECT,
-    SCREEN_GAME
+    SCREEN_GAME,
+    SCREEN_RULES
 } ViewScreen;
 
 static const RECT kBtnUndo    = { PANEL_X, 112, PANEL_X + PANEL_W, 170 };
@@ -82,8 +86,22 @@ static const RECT kOverlayBtn = {
 };
 
 /* 主界面按钮 */
-static const RECT kBtnMenuStart = { 270, 316, 530, 380 };
-static const RECT kBtnMenuExit  = { 270, 406, 530, 470 };
+static const RECT kBtnMenuStart = { 270, 296, 530, 352 };
+static const RECT kBtnMenuRules = { 270, 368, 530, 424 };
+static const RECT kBtnMenuExit  = { 270, 440, 530, 496 };
+
+/* 规则说明界面返回按钮 */
+static const RECT kBtnRulesBack = { 300, 574, 500, 630 };
+
+/* 选关任务弹窗（居中） */
+#define POPUP_W 460
+#define POPUP_H 310
+#define POPUP_X ((WIN_W - POPUP_W) / 2)
+#define POPUP_Y ((WIN_H - POPUP_H) / 2)
+static const RECT kBtnPopupStart = {
+    POPUP_X + (POPUP_W - 200) / 2, POPUP_Y + 240,
+    POPUP_X + (POPUP_W - 200) / 2 + 200, POPUP_Y + 294
+};
 
 /* 对局内“返回选关”按钮 */
 static const RECT kBtnGameBack  = { PANEL_X, 586, PANEL_X + PANEL_W, 634 };
@@ -201,6 +219,7 @@ struct GameView {
     const LevelConfig* levels;      /* 关卡表（main.c 的 kLevels，View 不负责释放） */
     int levelCount;
     int levelPage;                  /* 选关当前页，从 0 开始 */
+    int pendingLevel;               /* 选关任务弹窗对应的关卡下标，-1 表示未打开 */
 
     HDC memDC;
     HBITMAP memBmp;
@@ -933,7 +952,19 @@ static int menu_hit_test(GameView* v, int x, int y)
     pt.x = x;
     pt.y = y;
     if (PtInRect(&kBtnMenuStart, pt)) return BTN_MENU_START;
+    if (PtInRect(&kBtnMenuRules, pt)) return BTN_MENU_RULES;
     if (PtInRect(&kBtnMenuExit, pt)) return BTN_MENU_EXIT;
+    return BTN_NONE;
+}
+
+/* 规则说明界面按钮命中 */
+static int rules_hit_test(GameView* v, int x, int y)
+{
+    POINT pt;
+    (void)v;
+    pt.x = x;
+    pt.y = y;
+    if (PtInRect(&kBtnRulesBack, pt)) return BTN_RULES_BACK;
     return BTN_NONE;
 }
 
@@ -1206,8 +1237,150 @@ static void draw_menu(GameView* v, HDC dc)
 
     draw_button(v, dc, &kBtnMenuStart, L"开始游戏", 1,
                 v->hover == BTN_MENU_START, 0, 0);
+    draw_button(v, dc, &kBtnMenuRules, L"规则说明", 1,
+                v->hover == BTN_MENU_RULES, 0, 0);
     draw_button(v, dc, &kBtnMenuExit, L"退出游戏", 1,
                 v->hover == BTN_MENU_EXIT, 0, 0);
+}
+
+/* 规则说明界面：基础规则 + 特殊宝石图鉴 */
+static void draw_rules(GameView* v, HDC dc)
+{
+    typedef struct {
+        int color;
+        Special sp;
+        const wchar_t* name;
+        const wchar_t* gen;
+        const wchar_t* eff;
+    } GalleryItem;
+    static const GalleryItem kGallery[4] = {
+        { GEM_RED,    SPECIAL_LINE_H,  L"行宝石",   L"生成：横向 4 连消除",          L"效果：清除所在整行" },
+        { GEM_BLUE,   SPECIAL_LINE_V,  L"列宝石",   L"生成：纵向 4 连消除",          L"效果：清除所在整列" },
+        { GEM_YELLOW, SPECIAL_BOMB,    L"炸弹宝石", L"生成：L / T 形交叉消除",       L"效果：清除周围 3×3" },
+        { GEM_PURPLE, SPECIAL_RAINBOW, L"彩虹宝石", L"生成：5 颗及以上同色连线",     L"效果：清除同色连通宝石" }
+    };
+    RECT full;
+    int i;
+    const COLORREF cardFill = RGB(32, 38, 58);
+    const COLORREF cardBorder = RGB(76, 90, 130);
+
+    full.left = 0;
+    full.top = 0;
+    full.right = WIN_W;
+    full.bottom = WIN_H;
+    fill_solid_rect(dc, &full, dimmed(v, RGB(24, 28, 44)));
+
+    draw_text(dc, v->fontBig, dimmed(v, RGB(255, 236, 170)), L"游戏规则",
+              0, 22, WIN_W, 56, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+    /* 基础规则卡片 */
+    fill_round_rect(dc, 60, 92, 740, 222, 16, cardFill, cardBorder, 2);
+    draw_text(dc, v->fontSmall, dimmed(v, RGB(214, 222, 240)),
+              L"基础玩法：点击一颗宝石，再点相邻宝石交换；形成 3 颗及以上同色连线即可消除。",
+              76, 100, 648, 28, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    draw_text(dc, v->fontSmall, dimmed(v, RGB(214, 222, 240)),
+              L"连锁得分：连续消除会提升连击倍率，一次消除的宝石越多、得分越高。",
+              76, 128, 648, 28, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    draw_text(dc, v->fontSmall, dimmed(v, RGB(214, 222, 240)),
+              L"过关条件：在限定步数内达到目标分数，或收集足够的指定颜色宝石。",
+              76, 156, 648, 28, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    draw_text(dc, v->fontSmall, dimmed(v, RGB(214, 222, 240)),
+              L"组合与联动：相邻的行 / 列 / 炸弹宝石可交换触发组合；双彩虹交换清除全屏。",
+              76, 184, 648, 28, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+    /* 特殊宝石图鉴 */
+    draw_text(dc, v->fontButton, dimmed(v, RGB(255, 236, 170)), L"特殊宝石图鉴",
+              0, 228, WIN_W, 30, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+    for (i = 0; i < 4; i++) {
+        int col = i % 2;
+        int row = i / 2;
+        int x1 = 60 + col * (330 + 20);
+        int y1 = 264 + row * (126 + 14);
+        int x2 = x1 + 330;
+        int y2 = y1 + 126;
+        Gem g;
+        g.color = (uint8_t)kGallery[i].color;
+        g.special = (uint8_t)kGallery[i].sp;
+
+        fill_round_rect(dc, x1, y1, x2, y2, 14, cardFill, cardBorder, 2);
+        draw_gem_ex(v, dc, x1 + 58, y1 + 63, 1.05, g, 1.0, cardFill);
+        draw_text(dc, v->fontButton, dimmed(v, RGB(255, 242, 190)), kGallery[i].name,
+                  x1 + 116, y1 + 12, 200, 30, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        draw_text(dc, v->fontSmall, dimmed(v, RGB(214, 222, 240)), kGallery[i].gen,
+                  x1 + 116, y1 + 46, 204, 28, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        draw_text(dc, v->fontSmall, dimmed(v, RGB(170, 182, 210)), kGallery[i].eff,
+                  x1 + 116, y1 + 76, 204, 28, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    }
+
+    draw_button(v, dc, &kBtnRulesBack, L"返回主菜单", 1,
+                v->hover == BTN_RULES_BACK, 0, 0);
+}
+
+/* 选关任务弹窗：本轮任务、限制步数，居中对齐，底部「开始游戏」按钮 */
+static void draw_level_popup(GameView* v, HDC dc, int idx)
+{
+    const LevelConfig* lv;
+    wchar_t nameBuf[64];
+    wchar_t buf[128];
+    const COLORREF accent = RGB(110, 170, 255);
+
+    if (!v || idx < 0 || idx >= v->levelCount) return;
+    lv = &v->levels[idx];
+    if (lv->name && lv->name[0]) {
+        MultiByteToWideChar(CP_UTF8, 0, lv->name, -1, nameBuf, 64);
+        nameBuf[63] = L'\0';
+    } else {
+        wcopy(nameBuf, 64, L"关卡");
+    }
+
+    /* 阴影与面板 */
+    fill_round_rect(dc, POPUP_X + 8, POPUP_Y + 8,
+                    POPUP_X + POPUP_W + 8, POPUP_Y + POPUP_H + 8, 18,
+                    RGB(8, 10, 18), RGB(8, 10, 18), 1);
+    fill_round_rect(dc, POPUP_X, POPUP_Y,
+                    POPUP_X + POPUP_W, POPUP_Y + POPUP_H, 18,
+                    RGB(36, 42, 66), accent, 3);
+
+    draw_text(dc, v->fontBig, RGB(255, 236, 170), nameBuf,
+              POPUP_X, POPUP_Y + 10, POPUP_W, 54,
+              DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+    draw_text(dc, v->fontSmall, RGB(150, 162, 192), L"本轮任务",
+              POPUP_X, POPUP_Y + 72, POPUP_W, 24,
+              DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    if (lv->goalCount > 0) {
+        wcopy(buf, 128, L"收集 ");
+        wappend(buf, 128, goal_color_name(lv->goalColor));
+        wappend(buf, 128, L" ");
+        wappend_int(buf, 128, lv->goalCount);
+        wappend(buf, 128, L" 颗");
+    } else {
+        wcopy(buf, 128, L"达到 ");
+        wappend_int(buf, 128, lv->targetScore);
+        wappend(buf, 128, L" 分");
+    }
+    draw_text(dc, v->fontNormal, RGB(232, 238, 250), buf,
+              POPUP_X, POPUP_Y + 96, POPUP_W, 34,
+              DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+    draw_text(dc, v->fontSmall, RGB(150, 162, 192), L"限制步数",
+              POPUP_X, POPUP_Y + 136, POPUP_W, 24,
+              DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    wcopy(buf, 128, L"");
+    wappend_int(buf, 128, lv->moves);
+    wappend(buf, 128, L" 步");
+    draw_text(dc, v->fontNormal, RGB(232, 238, 250), buf,
+              POPUP_X, POPUP_Y + 160, POPUP_W, 34,
+              DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+    draw_text(dc, v->fontSmall, RGB(150, 162, 192),
+              L"星级按结算得分与目标分评定 1~3 星",
+              POPUP_X, POPUP_Y + 200, POPUP_W, 24,
+              DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+    draw_button(v, dc, &kBtnPopupStart, L"开始游戏", 1,
+                v->hover == BTN_POPUP_START, 1, RGB(66, 190, 120));
 }
 
 static void draw_level_select(GameView* v, HDC dc)
@@ -1320,11 +1493,31 @@ static void view_render(GameView* v)
         v->dirty = 0;
         return;
     }
-    if (v->screen == SCREEN_LEVEL_SELECT) {
+    if (v->screen == SCREEN_RULES) {
         v->dim = 0.0;
         v->gemAlpha = 1.0;
-        v->hover = select_hit_test(v, v->mouseX, v->mouseY);
-        draw_level_select(v, dc);
+        v->hover = rules_hit_test(v, v->mouseX, v->mouseY);
+        draw_rules(v, dc);
+        v->dirty = 0;
+        return;
+    }
+    if (v->screen == SCREEN_LEVEL_SELECT) {
+        v->gemAlpha = 1.0;
+        if (v->pendingLevel >= v->levelCount) v->pendingLevel = -1;
+        if (v->pendingLevel >= 0) {
+            POINT pt;
+            pt.x = v->mouseX;
+            pt.y = v->mouseY;
+            v->dim = 0.55;
+            v->hover = PtInRect(&kBtnPopupStart, pt) ? BTN_POPUP_START : BTN_NONE;
+            draw_level_select(v, dc);
+            v->dim = 0.0;
+            draw_level_popup(v, dc, v->pendingLevel);
+        } else {
+            v->dim = 0.0;
+            v->hover = select_hit_test(v, v->mouseX, v->mouseY);
+            draw_level_select(v, dc);
+        }
         v->dirty = 0;
         return;
     }
@@ -1519,31 +1712,63 @@ static void view_on_click(GameView* v, int x, int y)
         int hit = menu_hit_test(v, x, y);
         if (hit == BTN_MENU_START) {
             v->levelPage = 0;
+            v->pendingLevel = -1;
             v->screen = SCREEN_LEVEL_SELECT;
+            v->dirty = 1;
+        } else if (hit == BTN_MENU_RULES) {
+            v->screen = SCREEN_RULES;
             v->dirty = 1;
         } else if (hit == BTN_MENU_EXIT) {
             if (v->hwnd) PostMessageW(v->hwnd, WM_CLOSE, 0, 0);
         }
         return;
     }
-    if (v->screen == SCREEN_LEVEL_SELECT) {
-        int hit = select_hit_test(v, x, y);
-        if (hit == BTN_SELECT_BACK) {
+    if (v->screen == SCREEN_RULES) {
+        int hit = rules_hit_test(v, x, y);
+        if (hit == BTN_RULES_BACK) {
             v->screen = SCREEN_MENU;
             v->dirty = 1;
-        } else if (hit == BTN_PAGE_PREV) {
-            if (v->levelPage > 0) v->levelPage--;
-            v->dirty = 1;
-        } else if (hit == BTN_PAGE_NEXT) {
-            if (v->levelPage + 1 < level_page_count(v)) v->levelPage++;
-            v->dirty = 1;
-        } else if (hit >= BTN_LEVEL_BASE) {
-            int idx = hit - BTN_LEVEL_BASE;
-            if (idx >= 0 && idx < v->levelCount) {
-                controller_start_level(v->ctrl, idx);
-                clear_transient(v);
-                v->screen = SCREEN_GAME;
+        }
+        return;
+    }
+    if (v->screen == SCREEN_LEVEL_SELECT) {
+        if (v->pendingLevel >= 0) {
+            POINT p;
+            p.x = x;
+            p.y = y;
+            if (PtInRect(&kBtnPopupStart, p)) {
+                int idx = v->pendingLevel;
+                v->pendingLevel = -1;
+                if (idx >= 0 && idx < v->levelCount) {
+                    controller_start_level(v->ctrl, idx);
+                    clear_transient(v);
+                    v->screen = SCREEN_GAME;
+                }
                 v->dirty = 1;
+            } else if (x < POPUP_X || x >= POPUP_X + POPUP_W ||
+                       y < POPUP_Y || y >= POPUP_Y + POPUP_H) {
+                v->pendingLevel = -1;   /* 点击弹窗外部关闭 */
+                v->dirty = 1;
+            }
+            return;
+        }
+        {
+            int hit = select_hit_test(v, x, y);
+            if (hit == BTN_SELECT_BACK) {
+                v->screen = SCREEN_MENU;
+                v->dirty = 1;
+            } else if (hit == BTN_PAGE_PREV) {
+                if (v->levelPage > 0) v->levelPage--;
+                v->dirty = 1;
+            } else if (hit == BTN_PAGE_NEXT) {
+                if (v->levelPage + 1 < level_page_count(v)) v->levelPage++;
+                v->dirty = 1;
+            } else if (hit >= BTN_LEVEL_BASE) {
+                int idx = hit - BTN_LEVEL_BASE;
+                if (idx >= 0 && idx < v->levelCount) {
+                    v->pendingLevel = idx;   /* 先弹出任务确认窗 */
+                    v->dirty = 1;
+                }
             }
         }
         return;
@@ -1678,9 +1903,17 @@ static LRESULT CALLBACK view_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         if (v && wParam == VK_ESCAPE) {
             if (v->screen == SCREEN_GAME) {
                 v->screen = SCREEN_LEVEL_SELECT;
+                v->pendingLevel = -1;
                 clear_transient(v);
                 v->dirty = 1;
             } else if (v->screen == SCREEN_LEVEL_SELECT) {
+                if (v->pendingLevel >= 0) {
+                    v->pendingLevel = -1;
+                } else {
+                    v->screen = SCREEN_MENU;
+                }
+                v->dirty = 1;
+            } else if (v->screen == SCREEN_RULES) {
                 v->screen = SCREEN_MENU;
                 v->dirty = 1;
             }
@@ -1748,6 +1981,7 @@ GameView* view_create(GameController* controller, const LevelConfig* levels, int
     v->levels = levels;
     v->levelCount = (levels && levelCount > 0) ? levelCount : 0;
     v->levelPage = 0;
+    v->pendingLevel = -1;
     v->screen = SCREEN_MENU;
     v->mouseX = -1;
     v->mouseY = -1;
