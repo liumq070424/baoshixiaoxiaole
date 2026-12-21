@@ -834,6 +834,138 @@ static void test_extension_rainbow_linkage(void)
     }
 }
 
+/* ===== 拓展功能 04：自动洗牌（无合法交换时自动重排盘面） =====
+   说明：实测 3,000,000 个种子用 board_init 生成的初始盘面全部有解（5 色 8×8 几乎不会
+   自然无解），开局/重开时的自动洗牌无法用真实种子黑盒触发；这里用 board_load_dump
+   摆出无解盘面（kNoMatchBoard，斜纹盘面没有任何可行交换），验证 finish_animation
+   回到空闲前的洗牌行为——开局/重开路径与它共用同一个内部辅助函数。 */
+static void test_extension_auto_shuffle(void)
+{
+    LevelConfig lv = { "洗牌", 1000000, 10, 7u };
+    GameController* c;
+    BoardState dead, before, shuffled;
+    HudState h0, h1, h2;
+    Pos a, b;
+
+    /* 1) 有解盘面：回到空闲时不做洗牌，盘面逐格不变 */
+    c = controller_create(&lv, 1);
+    TEST_ASSERT(c != NULL);
+    if (c == NULL) return;
+    ctrl_set_board(c, kCornerBoard);
+    before = board_snapshot(controller_board(c));
+    TEST_ASSERT_EQ(1, controller_hint(c, &a, &b));
+    controller_finish_animation(c);
+    TEST_ASSERT_EQ(PHASE_IDLE, controller_hud(c).phase);
+    TEST_ASSERT(ctrl_board_equals(c, before));
+    controller_destroy(c);
+
+    /* 2) 无解盘面：回到空闲前自动洗牌，洗牌后盘面有解、无空格、分数步数不变 */
+    c = controller_create(&lv, 1);
+    TEST_ASSERT(c != NULL);
+    if (c == NULL) return;
+    ctrl_set_board(c, kNoMatchBoard);
+    dead = board_snapshot(controller_board(c));
+    h0 = controller_hud(c);
+    TEST_ASSERT_EQ(0, controller_hint(c, &a, &b));   /* 摆出来的盘面确实无解 */
+    controller_finish_animation(c);
+    h1 = controller_hud(c);
+    TEST_ASSERT_EQ(PHASE_IDLE, h1.phase);
+    TEST_ASSERT_EQ(1, controller_hint(c, &a, &b));   /* 洗牌后必定能给出提示 */
+    TEST_ASSERT(board_are_adjacent(a, b));
+    TEST_ASSERT(!ctrl_board_equals(c, dead));        /* 盘面确实被重排过 */
+    TEST_ASSERT_EQ(0, ctrl_count_empty(c));          /* 重排出来的盘面没有空格 */
+    TEST_ASSERT_EQ(h0.score, h1.score);              /* 洗牌不改分数 */
+    TEST_ASSERT_EQ(h0.movesLeft, h1.movesLeft);      /* 洗牌不扣步数 */
+    TEST_ASSERT_EQ(1, controller_try_swap(c, a, b)); /* 洗牌后的提示交换确实合法 */
+    controller_destroy(c);
+
+    /* 3) 洗牌清空撤销栈：合法交换压栈后洗牌，再撤销应无效 */
+    c = controller_create(&lv, 1);
+    TEST_ASSERT(c != NULL);
+    if (c == NULL) return;
+    ctrl_set_board(c, kCornerBoard);
+    TEST_ASSERT_EQ(1, controller_try_swap(c, ctrl_pos(0, 0), ctrl_pos(1, 0)));
+    h1 = controller_hud(c);                          /* 已加分、已扣 1 步 */
+    TEST_ASSERT_EQ(PHASE_ANIMATING, h1.phase);
+    ctrl_set_board(c, kNoMatchBoard);                /* 把动画后的盘面换成无解盘面 */
+    TEST_ASSERT_EQ(0, controller_hint(c, &a, &b));
+    controller_finish_animation(c);                  /* 未过关、步数未尽 → 洗牌 */
+    h2 = controller_hud(c);
+    TEST_ASSERT_EQ(PHASE_IDLE, h2.phase);
+    TEST_ASSERT_EQ(1, controller_hint(c, &a, &b));
+    TEST_ASSERT_EQ(h1.score, h2.score);
+    TEST_ASSERT_EQ(h1.movesLeft, h2.movesLeft);
+    shuffled = board_snapshot(controller_board(c));
+    controller_undo(c);                              /* 撤销栈已清空：无效果 */
+    h1 = controller_hud(c);
+    TEST_ASSERT(ctrl_board_equals(c, shuffled));     /* 盘面保持洗牌结果 */
+    TEST_ASSERT_EQ(h2.score, h1.score);
+    TEST_ASSERT_EQ(h2.movesLeft, h1.movesLeft);
+    TEST_ASSERT_EQ(PHASE_IDLE, h1.phase);
+    controller_destroy(c);
+
+    /* 4) 过关 / 失败判定顺序不变：过关、失败分支都不洗牌 */
+    {
+        LevelConfig win = { "过关", 10, 5, 7u };
+        LevelConfig lose = { "失败", 1000000, 1, 7u };
+
+        c = controller_create(&win, 1);
+        ctrl_set_board(c, kCornerBoard);
+        TEST_ASSERT_EQ(1, controller_try_swap(c, ctrl_pos(0, 0), ctrl_pos(1, 0)));
+        ctrl_set_board(c, kNoMatchBoard);
+        controller_finish_animation(c);              /* 达标优先：不洗牌 */
+        TEST_ASSERT_EQ(PHASE_LEVEL_CLEAR, controller_hud(c).phase);
+        TEST_ASSERT_EQ(0, controller_hint(c, &a, &b));   /* 盘面仍是无解盘面 */
+        controller_destroy(c);
+
+        c = controller_create(&lose, 1);
+        ctrl_set_board(c, kCornerBoard);
+        TEST_ASSERT_EQ(1, controller_try_swap(c, ctrl_pos(0, 0), ctrl_pos(1, 0)));
+        ctrl_set_board(c, kNoMatchBoard);
+        controller_finish_animation(c);              /* 步数用尽：不洗牌 */
+        TEST_ASSERT_EQ(PHASE_GAME_OVER, controller_hud(c).phase);
+        TEST_ASSERT_EQ(0, controller_hint(c, &a, &b));   /* 盘面仍是无解盘面 */
+        controller_destroy(c);
+    }
+
+    /* 5) 确定性：同 seed 同盘面两次洗牌结果一致，且与按公开规则镜像模拟一致 */
+    c = controller_create(&lv, 1);
+    TEST_ASSERT(c != NULL);
+    if (c == NULL) return;
+    ctrl_set_board(c, kNoMatchBoard);
+    controller_finish_animation(c);
+    {
+        BoardState s1 = board_snapshot(controller_board(c));
+        GameController* c2 = controller_create(&lv, 1);
+        BoardModel mir;
+        BoardState ms;
+        Pos ma, mb;
+        uint32_t seed;
+        int t;
+
+        ctrl_set_board(c2, kNoMatchBoard);
+        controller_finish_animation(c2);
+        {
+            BoardState s2 = board_snapshot(controller_board(c2));
+            TEST_ASSERT(memcmp(&s1, &s2, sizeof(BoardState)) == 0);
+        }
+        controller_destroy(c2);
+
+        /* 镜像：board_init(seed) 之后的 rng 状态 → 反复「rng 推进一步当种子 + board_init」直到有解 */
+        board_init(&mir, lv.seed);
+        TEST_ASSERT_EQ(1, board_load_dump(&mir, kNoMatchBoard));
+        for (t = 0; t < 100; t++) {
+            seed = mir.rng * 1664525u + 1013904223u;
+            board_init(&mir, seed);
+            if (match_find_hint(&mir, &ma, &mb)) break;
+        }
+        TEST_ASSERT(t < 100);
+        ms = board_snapshot(&mir);
+        TEST_ASSERT(memcmp(&ms, &s1, sizeof(BoardState)) == 0);
+    }
+    controller_destroy(c);
+}
+
 void run_controller_tests(void)
 {
     test_invalid_swap();
@@ -851,4 +983,5 @@ void run_controller_tests(void)
     test_extension_rainbow_pair_and_swap();
     test_extension_rainbow_swap_controller();
     test_extension_rainbow_linkage();
+    test_extension_auto_shuffle();
 }
