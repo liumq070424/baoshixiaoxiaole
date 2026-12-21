@@ -317,8 +317,19 @@ static void test_level_clear_and_game_over(void)
     LevelConfig level = { 0 };
     GameController* c;
 
-    /* 过关：目标分很小，一次合法交换就能达到 */
-    level.name = "过关"; level.targetScore = 10; level.moves = 5; level.seed = 7u;
+    /* 步数未尽：即使已达到目标分也继续游戏（步数为 0 才结束关卡） */
+    level.name = "继续"; level.targetScore = 10; level.moves = 5; level.seed = 7u;
+    c = controller_create(&level, 1);
+    ctrl_set_board(c, kCornerBoard);
+    TEST_ASSERT_EQ(1, controller_try_swap(c, ctrl_pos(0, 0), ctrl_pos(1, 0)));
+    controller_finish_animation(c);
+    TEST_ASSERT(controller_hud(c).score >= 10);
+    TEST_ASSERT_EQ(PHASE_IDLE, controller_hud(c).phase);
+    TEST_ASSERT_EQ(TURN_NONE, controller_last_report(c)->kind);
+    controller_destroy(c);
+
+    /* 过关：目标分很小、只有 1 步，步数用完后达标 → 过关 */
+    level.name = "过关"; level.targetScore = 10; level.moves = 1; level.seed = 7u;
     c = controller_create(&level, 1);
     ctrl_set_board(c, kCornerBoard);
     TEST_ASSERT_EQ(1, controller_try_swap(c, ctrl_pos(0, 0), ctrl_pos(1, 0)));
@@ -351,8 +362,8 @@ static void test_level_clear_and_game_over(void)
 static void test_next_level(void)
 {
     LevelConfig levels[2] = {
-        { "第一关", 10, 5, 7u },
-        { "第二关", 10, 3, 9u }
+        { "第一关", 10, 1, 7u },
+        { "第二关", 10, 1, 9u }
     };
     GameController* c = controller_create(levels, 2);
 
@@ -374,7 +385,7 @@ static void test_next_level(void)
     controller_next_level(c);
     TEST_ASSERT_EQ(1, controller_hud(c).level);
     TEST_ASSERT_EQ(0, controller_hud(c).score);
-    TEST_ASSERT_EQ(3, controller_hud(c).movesLeft);
+    TEST_ASSERT_EQ(1, controller_hud(c).movesLeft);
     TEST_ASSERT_EQ(10, controller_hud(c).target);
     TEST_ASSERT_EQ(PHASE_IDLE, controller_hud(c).phase);
     TEST_ASSERT_EQ(TURN_NONE, controller_last_report(c)->kind);
@@ -383,7 +394,7 @@ static void test_next_level(void)
     controller_undo(c);
     TEST_ASSERT_EQ(1, controller_hud(c).level);
     TEST_ASSERT_EQ(0, controller_hud(c).score);
-    TEST_ASSERT_EQ(3, controller_hud(c).movesLeft);
+    TEST_ASSERT_EQ(1, controller_hud(c).movesLeft);
 
     /* 最后一关过关后再 next_level 无效，停在第 2 关 */
     ctrl_set_board(c, kCornerBoard);
@@ -906,7 +917,7 @@ static void test_extension_auto_shuffle(void)
 
     /* 4) 过关 / 失败判定顺序不变：过关、失败分支都不洗牌 */
     {
-        LevelConfig win = { "过关", 10, 5, 7u };
+        LevelConfig win = { "过关", 10, 1, 7u };
         LevelConfig lose = { "失败", 1000000, 1, 7u };
 
         c = controller_create(&win, 1);
@@ -1150,7 +1161,7 @@ static void test_extension_collection_goal(void)
 
     /* 2) 收集达标即过关（即使分数远低于 targetScore）；计数不封顶；恰好等于 goalCount 过关 */
     {
-        LevelConfig lv = { "过关", 1000000, 10, 7u, GEM_RED, 1 };
+        LevelConfig lv = { "过关", 1000000, 1, 7u, GEM_RED, 1 };
         GameController* c = controller_create(&lv, 1);
         Pos a = { 0, 0 };
         Pos b = { 1, 0 };
@@ -1178,7 +1189,7 @@ static void test_extension_collection_goal(void)
         TEST_ASSERT(count >= 3);
 
         {
-            LevelConfig eq = { "恰好", 1000000, 10, 7u, GEM_RED, count };
+            LevelConfig eq = { "恰好", 1000000, 1, 7u, GEM_RED, count };
             c = controller_create(&eq, 1);
             ctrl_set_board(c, kCornerBoard);
             TEST_ASSERT_EQ(1, controller_try_swap(c, a, b));
@@ -1188,7 +1199,7 @@ static void test_extension_collection_goal(void)
             controller_destroy(c);
         }
         {
-            LevelConfig over = { "超过", 1000000, 10, 7u, GEM_RED, count - 1 };
+            LevelConfig over = { "超过", 1000000, 1, 7u, GEM_RED, count - 1 };
             c = controller_create(&over, 1);
             ctrl_set_board(c, kCornerBoard);
             TEST_ASSERT_EQ(1, controller_try_swap(c, a, b));
@@ -1243,7 +1254,7 @@ static void test_extension_collection_goal(void)
     /* 5) 切关 / 重新开始清零并按新关卡配置：next_level 后取第二关的 goalColor / goalCount */
     {
         LevelConfig levels[2] = {
-            { "第1关", 1000000, 10, 7u, GEM_RED, 1 },
+            { "第1关", 1000000, 1, 7u, GEM_RED, 1 },
             { "第2关", 1000000, 10, 9u, GEM_BLUE, 50 }
         };
         GameController* c = controller_create(levels, 2);
@@ -1277,7 +1288,7 @@ static void test_extension_collection_goal(void)
 
     /* 6) goalColor 越界按红色处理 */
     {
-        LevelConfig lv = { "越界色", 1000000, 10, 7u, 99, 1 };
+        LevelConfig lv = { "越界色", 1000000, 1, 7u, 99, 1 };
         GameController* c = controller_create(&lv, 1);
         Pos a = { 0, 0 };
         Pos b = { 1, 0 };
