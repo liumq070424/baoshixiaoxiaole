@@ -9,6 +9,7 @@ typedef struct {
     BoardState board;   /* 交换前棋盘快照 */
     int score;          /* 交换前分数 */
     int movesLeft;      /* 交换前剩余步数 */
+    int goalCollected;  /* 交换前已收集颗数（拓展功能06） */
 } UndoEntry;
 
 /* 定长数组 + 栈顶指针 */
@@ -54,6 +55,7 @@ struct GameController {
     BoardModel board;       /* 当前棋盘 */
     int score;              /* 当前分数 */
     int movesLeft;          /* 剩余步数 */
+    int goalCollected;      /* 当前已收集的目标颜色颗数（拓展功能06） */
     Phase phase;            /* 当前阶段 */
     Pos selected;           /* 已选格；无选中为 {-1,-1} */
     UndoStack undo;         /* 撤销栈（A-D1） */
@@ -62,6 +64,52 @@ struct GameController {
 
 /* ===== 拓展功能 04：自动洗牌（docs/拓展功能/04-自动洗牌.md） ===== */
 #define SHUFFLE_MAX_TRIES 100   /* 重排次数上限，防止极端情况下死循环 */
+
+/* ===== 拓展功能 06：收集目标关卡（docs/拓展功能/06-收集目标关卡.md） ===== */
+
+/* 当前关卡的收集目标颗数；goalCount <= 0 时返回 0，表示分数目标关 */
+static int ctrl_goal_count(const GameController* c)
+{
+    return c->levels[c->level].goalCount > 0 ? c->levels[c->level].goalCount : 0;
+}
+
+/* 当前关卡的收集目标颜色；分数目标关返回 0（红），越界值按 0 处理 */
+static int ctrl_goal_color(const GameController* c)
+{
+    int color;
+    if (ctrl_goal_count(c) <= 0) {
+        return (int)GEM_RED;
+    }
+    color = c->levels[c->level].goalColor;
+    if (color < (int)GEM_RED || color > (int)GEM_BLUE) {
+        return (int)GEM_RED;
+    }
+    return color;
+}
+
+/* 统计一次合法回合的 CascadeResult 中清除的 goalColor 宝石颗数：
+   逐轮遍历 cleared，按该轮 before 快照里的颜色计数；分数目标关恒返回 0 */
+static int ctrl_count_goal_cleared(const GameController* c, const CascadeResult* cas)
+{
+    int goalCount = ctrl_goal_count(c);
+    int color = ctrl_goal_color(c);
+    int total = 0;
+
+    if (goalCount <= 0) {
+        return 0;
+    }
+    for (int i = 0; i < cas->stepCount; i++) {
+        const CascadeStep* step = &cas->steps[i];
+        for (int k = 0; k < step->clearedCount; k++) {
+            Pos p = step->cleared[k];
+            if (board_in_bounds(p.r, p.c) &&
+                (int)step->before.cells[p.r][p.c].color == color) {
+                total++;
+            }
+        }
+    }
+    return total;
+}
 
 /* 当前盘面是否存在合法交换：原样转调 match_find_hint（只读，不动棋盘与 rng） */
 static int ctrl_has_legal_move(const GameController* c)
@@ -137,6 +185,7 @@ void controller_start_level(GameController* c, int idx) {
     ctrl_ensure_legal_move(c);/*拓展功能04：初始盘面无合法交换时自动洗牌*/
     c->score = 0;
     c->movesLeft = c->levels[idx].moves;
+    c->goalCollected = 0;/*拓展功能06：新开一关收集计数清零*/
     c->phase = PHASE_IDLE;
     c->selected.r = -1;
     c->selected.c = -1;
@@ -182,6 +231,9 @@ HudState controller_hud(const GameController* c) {
     h.movesLeft = c->movesLeft;
     h.phase = c->phase;
     h.selected = c->selected;
+    h.goalColor = ctrl_goal_color(c);
+    h.goalCount = ctrl_goal_count(c);
+    h.goalCollected = (h.goalCount > 0) ? c->goalCollected : 0;
     return h;
 }
 const TurnReport* controller_last_report(const GameController* c) {
@@ -233,6 +285,7 @@ void controller_undo(GameController* c) {
     board_restore(&c->board, e.board);
     c->score = e.score;
     c->movesLeft = e.movesLeft;
+    c->goalCollected = e.goalCollected;
     c->selected.r = -1;
     c->selected.c = -1;
     c->phase = PHASE_IDLE;
@@ -273,11 +326,44 @@ int controller_try_swap(GameController* c, Pos a, Pos b) {
         entry.board = before;
         entry.score = c->score;
         entry.movesLeft = c->movesLeft;
+        entry.goalCollected = c->goalCollected;
         undo_push(&c->undo, entry);
 
         match_resolve_rainbow_swap(&c->board, a, b, &cas);   /* 内部先交换，再清全屏并继续普通级联 */
 
         c->score += cas.totalScore;
+        c->goalCollected += ctrl_count_goal_cleared(c, &cas);
+        c->movesLeft--;
+
+        report_clear(&c->lastReport);
+        c->lastReport.kind = TURN_DONE;
+        c->lastReport.a = a;
+        c->lastReport.b = b;
+        c->lastReport.boardBefore = before;
+        c->lastReport.gained = cas.totalScore;
+        c->lastReport.stepCount = cas.stepCount;
+        for (int i = 0; i < cas.stepCount; i++) {
+            c->lastReport.steps[i] = cas.steps[i];
+        }
+
+        c->phase = PHASE_ANIMATING;
+        c->selected.r = -1;
+        c->selected.c = -1;
+        return 1;
+    }
+
+    /* 0) 拓展功能05：两颗相邻的行/列/炸弹宝石组合交换，即使不构成普通三连也判合法 */
+    if (match_is_special_combo(&c->board, a, b)) {
+        entry.board = before;
+        entry.score = c->score;
+        entry.movesLeft = c->movesLeft;
+        entry.goalCollected = c->goalCollected;
+        undo_push(&c->undo, entry);
+
+        match_resolve_special_combo(&c->board, a, b, &cas);
+
+        c->score += cas.totalScore;
+        c->goalCollected += ctrl_count_goal_cleared(c, &cas);
         c->movesLeft--;
 
         report_clear(&c->lastReport);
@@ -316,12 +402,14 @@ int controller_try_swap(GameController* c, Pos a, Pos b) {
     entry.board = before;
     entry.score = c->score;
     entry.movesLeft = c->movesLeft;
+    entry.goalCollected = c->goalCollected;
     undo_push(&c->undo, entry);
 
     board_swap(&c->board, a, b);              /* 真实交换 */
     match_resolve_cascade(&c->board, &cas);   /* 扫描->消除->特殊宝石扩散->下落补充->再扫描 */
 
     c->score += cas.totalScore;
+    c->goalCollected += ctrl_count_goal_cleared(c, &cas);
     c->movesLeft--;
 
     /* 4) 填回合报告：steps 必须复制一份，cas 是局部变量，函数返回后失效 */
@@ -344,11 +432,17 @@ int controller_try_swap(GameController* c, Pos a, Pos b) {
 
 /* B-D2:View 播完动画后调用：清空报告，并按当前分数/步数决定下一阶段 */
 void controller_finish_animation(GameController* c) {
+    int goalCount;
+    int cleared;
     if (c == NULL) {
         return;
     }
     report_clear(&c->lastReport);   /* 报告用完就清掉，kind 回到 TURN_NONE */
-    if (c->score >= c->levels[c->level].targetScore) {
+    /* 拓展功能06：收集目标关按累计收集数判定，分数目标关保持原分数判定 */
+    goalCount = ctrl_goal_count(c);
+    cleared = (goalCount > 0) ? (c->goalCollected >= goalCount)
+                              : (c->score >= c->levels[c->level].targetScore);
+    if (cleared) {
         c->phase = PHASE_LEVEL_CLEAR;   /* 达标优先判过关（步数正好用完也算过关） */
     } else if (c->movesLeft <= 0) {
         c->phase = PHASE_GAME_OVER;     /* 没达标且步数用完：失败 */
