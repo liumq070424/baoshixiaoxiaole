@@ -283,14 +283,12 @@ static void match_apply_combo(ClearCtx* ctx, Pos a, Pos b2, Special spA, Special
 	}
 }
 
-//本轮倍率：第1~5轮×1，第6~10轮×2，第11~15轮×3，第16~20轮×4，第21轮起×5
+//本轮倍率：第1轮×1、第2轮×2、第3轮×3……第5轮起封顶×5（连击逐轮递增）
 static int round_multiplier(int round) {
-	int m;
 	if (round <= 0) {
 		return 1;
 	}
-	m = (round - 1) / 5 + 1;
-	return m > 5 ? 5 : m;
+	return round > 5 ? 5 : round;
 }
 
 //单轮得分：消除格数×10×倍率 + 生成特殊宝石×50

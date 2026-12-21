@@ -150,6 +150,10 @@ void board_init(BoardModel* b, uint32_t seed)
 }
 
 /*A-B4:对棋盘每一列独立执行重力下落，并用 b->rng 在顶部空位补满新宝石，处理完后棋盘不再有 GEM_EMPTY*/
+/* 规则补充（12-21）：本次补位新生成的宝石之间不能直接形成三连（新-新-新）；
+   与盘面已有宝石可以形成三连（会在后续匹配阶段正常消除）。
+   用局部二维标记数组 refilled 记录本次补位生成的格子，取色时若会与左侧两格或上方两格
+   已经生成的新宝石构成三连则重取随机数（与 board_init 的防三连思路一致）。 */
 //顺序表
 typedef struct{
     Gem data[BOARD_ROWS];
@@ -171,34 +175,26 @@ static int appendElem(SeqList *L, Gem e)
     L->length++;
     return 1;
 }
-//头插
-static int insertElem(SeqList *L, Gem e)
-{
-    if(L->length >= BOARD_ROWS)
-    {
-        return 0;
-    }
-    for(int i = L->length; i > 0; i--)
-    {
-        L->data[i] = L->data[i - 1];
-    }
-    L->data[0] = e;
-    L->length++;
-    return 1;
-}
 //A-B4主函数
 void board_apply_gravity_and_refill(BoardModel* b)
 {
-    int emptyCount;         //空位个数
-    int c, r;
+    int emptyCount;
+    int c, r, i;
+    unsigned char refilled[BOARD_ROWS][BOARD_COLS];
+    for(r = 0; r < BOARD_ROWS; r++)
+    {
+        for(c = 0; c < BOARD_COLS; c++)
+        {
+            refilled[r][c] = 0;
+        }
+    }
     //遍历每一列
     for(c = 0; c < BOARD_COLS; c++)
     {
         SeqList column;
         initList(&column);
-        //初始化
         emptyCount = 0;
-        //将当前列的所有宝石添加到顺序表中,跳过空位,同时记录空位个数
+        //将当前列的非空宝石按原顺序收入顺序表，并统计空位数
         for(r = 0; r < BOARD_ROWS; r++)
         {
             if(b->grid[r][c].color == GEM_EMPTY)
@@ -208,18 +204,40 @@ void board_apply_gravity_and_refill(BoardModel* b)
             }
             appendElem(&column, b->grid[r][c]);
         }
-        //新增宝石,补满空位
-        for(r = 0; r < emptyCount; r++)
+        //原有宝石按相对顺序落到列底部
+        for(i = 0; i < column.length; i++)
         {
-            Gem new;
-            new.color = (uint8_t)board_next_color(b);
-            new.special = SPECIAL_NONE;
-            insertElem(&column, new);
+            b->grid[emptyCount + i][c] = column.data[i];
         }
-        //更新棋盘中的宝石
-        for(r = 0; r < column.length; r++)
+        //顶部空位逐个生成新宝石：新生成宝石之间不能直接形成三连（与已有宝石可形成三连）
+        //按原顺序表头插法等价顺序从补位块底部向上生成，使无冲突时随机颜色分布与原来一致
+        for(r = emptyCount - 1; r >= 0; r--)
         {
-            b->grid[r][c] = column.data[r];
+            uint8_t color;
+            while(1)
+            {
+                color = (uint8_t)board_next_color(b);
+                //横向：左侧两格均为本次补位新宝石且同色时，会形成纯新三连，重取
+                if(c >= 2 &&
+                   refilled[r][c - 1] && refilled[r][c - 2] &&
+                   b->grid[r][c - 1].color == color &&
+                   b->grid[r][c - 2].color == color)
+                {
+                    continue;
+                }
+                //纵向：下方两格均为本次补位新宝石且同色时，会形成纯新三连，重取
+                if(r + 2 < BOARD_ROWS &&
+                   refilled[r + 1][c] && refilled[r + 2][c] &&
+                   b->grid[r + 1][c].color == color &&
+                   b->grid[r + 2][c].color == color)
+                {
+                    continue;
+                }
+                break;
+            }
+            b->grid[r][c].color = color;
+            b->grid[r][c].special = SPECIAL_NONE;
+            refilled[r][c] = 1;
         }
     }
 }

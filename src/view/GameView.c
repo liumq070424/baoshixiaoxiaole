@@ -54,7 +54,9 @@ enum {
     BTN_UNDO,
     BTN_HINT,
     BTN_RESTART,
-    BTN_OVERLAY,
+    BTN_OVERLAY_BACK,
+    BTN_OVERLAY_RESTART,
+    BTN_OVERLAY_NEXT,
     BTN_MENU_START,
     BTN_MENU_RULES,
     BTN_MENU_EXIT,
@@ -78,12 +80,17 @@ typedef enum {
 static const RECT kBtnUndo    = { PANEL_X, 112, PANEL_X + PANEL_W, 170 };
 static const RECT kBtnHint    = { PANEL_X, 182, PANEL_X + PANEL_W, 240 };
 static const RECT kBtnRestart = { PANEL_X, 252, PANEL_X + PANEL_W, 310 };
-static const RECT kOverlayBtn = {
-    OVERLAY_X + (OVERLAY_W - 190) / 2,
-    OVERLAY_Y + 198,
-    OVERLAY_X + (OVERLAY_W - 190) / 2 + 190,
-    OVERLAY_Y + 254
-};
+
+/* 结算遮罩三个按钮：返回选关 / 再来一局 / 下一关卡 */
+#define OV_BTN_W   118
+#define OV_BTN_GAP 10
+#define OV_BTN_X0  (OVERLAY_X + (OVERLAY_W - (3 * OV_BTN_W + 2 * OV_BTN_GAP)) / 2)
+#define OV_BTN_Y   (OVERLAY_Y + 198)
+static const RECT kOverlayBtnBack    = { OV_BTN_X0, OV_BTN_Y, OV_BTN_X0 + OV_BTN_W, OV_BTN_Y + 56 };
+static const RECT kOverlayBtnRestart = { OV_BTN_X0 + OV_BTN_W + OV_BTN_GAP, OV_BTN_Y,
+                                         OV_BTN_X0 + 2 * OV_BTN_W + OV_BTN_GAP, OV_BTN_Y + 56 };
+static const RECT kOverlayBtnNext    = { OV_BTN_X0 + 2 * (OV_BTN_W + OV_BTN_GAP), OV_BTN_Y,
+                                         OV_BTN_X0 + 3 * OV_BTN_W + 2 * OV_BTN_GAP, OV_BTN_Y + 56 };
 
 /* 主界面按钮 */
 static const RECT kBtnMenuStart = { 270, 296, 530, 352 };
@@ -374,6 +381,23 @@ static const wchar_t* goal_color_name(int color)
     static const wchar_t* kNames[5] = { L"红色", L"绿色", L"黄色", L"紫色", L"蓝色" };
     if (color < 0 || color > 4) color = 0;
     return kNames[color];
+}
+
+/* 点击特殊宝石时在倍率下方文本框显示的名字、效果与彩虹宝石组合玩法 */
+static const wchar_t* special_gem_description(Special sp)
+{
+    switch (sp) {
+    case SPECIAL_LINE_H:
+        return L"行宝石（横线）\n效果：清除整行\n彩虹组合：清5×5\n并转普通宝石保留";
+    case SPECIAL_LINE_V:
+        return L"列宝石（竖线）\n效果：清除整列\n彩虹组合：清5×5\n并转普通宝石保留";
+    case SPECIAL_BOMB:
+        return L"炸弹宝石\n效果：清除周围3×3\n彩虹组合：清5×5\n并转普通宝石保留";
+    case SPECIAL_RAINBOW:
+        return L"彩虹宝石\n效果：清除同色连通块\n双彩虹：交换清全屏\n彩虹+特殊：清5×5\n并把特殊转普通";
+    default:
+        return NULL;
+    }
 }
 
 static int pos_equal(Pos a, Pos b)
@@ -937,13 +961,26 @@ static void render_board_content(GameView* v, HDC dc, const HudState* hud)
 
 /* ---------------- HUD、按钮、提示、遮罩 ---------------- */
 
+/* 当前是不是最后一关（关卡下标从 0 开始） */
+static int is_last_level(const GameView* v, const HudState* hud)
+{
+    if (!v || !hud) return 1;
+    return hud->level >= v->levelCount - 1;
+}
+
 static int view_hit_test(GameView* v, int x, int y, const HudState* hud)
 {
     POINT pt;
     pt.x = x;
     pt.y = y;
     if (hud->phase == PHASE_LEVEL_CLEAR || hud->phase == PHASE_GAME_OVER) {
-        return PtInRect(&kOverlayBtn, pt) ? BTN_OVERLAY : BTN_NONE;
+        if (PtInRect(&kOverlayBtnBack, pt)) return BTN_OVERLAY_BACK;
+        if (PtInRect(&kOverlayBtnRestart, pt)) return BTN_OVERLAY_RESTART;
+        if (hud->phase == PHASE_LEVEL_CLEAR && !is_last_level(v, hud) &&
+            PtInRect(&kOverlayBtnNext, pt)) {
+            return BTN_OVERLAY_NEXT;
+        }
+        return BTN_NONE;
     }
     if (hud->phase != PHASE_IDLE || v->animMode != ANIM_NONE) return BTN_NONE;
     if (PtInRect(&kBtnUndo, pt)) return BTN_UNDO;
@@ -1154,6 +1191,23 @@ static void draw_side_panel(GameView* v, HDC dc, const HudState* hud)
     /* 状态 / 操作说明卡片 */
     fill_round_rect(dc, PANEL_X, 470, PANEL_X + PANEL_W, 574, 14,
                     dimmed(v, RGB(32, 38, 58)), dimmed(v, RGB(56, 66, 98)), 2);
+    {
+        const wchar_t* spDesc = NULL;
+        if (hud->selected.r >= 0 && hud->selected.c >= 0) {
+            const BoardModel* b = controller_board(v->ctrl);
+            const Gem* g = b ? board_at(b, hud->selected.r, hud->selected.c) : NULL;
+            if (g && g->special != SPECIAL_NONE) {
+                spDesc = special_gem_description((Special)g->special);
+            }
+        }
+        if (spDesc) {
+            draw_text(dc, v->fontSmall, dimmed(v, RGB(120, 225, 255)), spDesc,
+                      PANEL_X + 8, 470, PANEL_W - 16, 104,
+                      DT_CENTER | DT_VCENTER | DT_WORDBREAK);
+            draw_button(v, dc, &kBtnGameBack, L"返回选关", enabled, v->hover == BTN_BACK, 0, 0);
+            return;
+        }
+    }
     if (v->statusText[0] && now < v->statusUntil) {
         draw_text(dc, v->fontSmall, dimmed(v, RGB(255, 214, 120)), v->statusText,
                   PANEL_X + 8, 470, PANEL_W - 16, 104,
@@ -1173,20 +1227,13 @@ static void draw_side_panel(GameView* v, HDC dc, const HudState* hud)
     draw_button(v, dc, &kBtnGameBack, L"返回选关", enabled, v->hover == BTN_BACK, 0, 0);
 }
 
-/* 当前是不是最后一关（关卡下标从 0 开始） */
-static int is_last_level(const GameView* v, const HudState* hud)
-{
-    if (!v || !hud) return 1;
-    return hud->level >= v->levelCount - 1;
-}
-
 static void draw_overlay(GameView* v, HDC dc, const HudState* hud)
 {
     wchar_t title[32];
     wchar_t sub[128];
-    const wchar_t* btnLabel;
     COLORREF accent;
     int clear = (hud->phase == PHASE_LEVEL_CLEAR);
+    int canNext = clear && !is_last_level(v, hud);
     int stars = controller_stars(v->ctrl);
     int i;
 
@@ -1205,7 +1252,6 @@ static void draw_overlay(GameView* v, HDC dc, const HudState* hud)
             wappend(sub, 128, L" / 目标 ");
             wappend_int(sub, 128, hud->target);
         }
-        btnLabel = is_last_level(v, hud) ? L"返回" : L"下一关";
         accent = RGB(66, 190, 120);
     } else {
         wcopy(title, 32, L"挑战失败");
@@ -1214,7 +1260,6 @@ static void draw_overlay(GameView* v, HDC dc, const HudState* hud)
         } else {
             wcopy(sub, 128, L"步数已用完，未达到目标分数");
         }
-        btnLabel = L"重开本关";
         accent = RGB(225, 95, 95);
     }
 
@@ -1244,7 +1289,12 @@ static void draw_overlay(GameView* v, HDC dc, const HudState* hud)
         }
     }
 
-    draw_button(v, dc, &kOverlayBtn, btnLabel, 1, v->hover == BTN_OVERLAY, 1, accent);
+    draw_button(v, dc, &kOverlayBtnBack, L"返回选关", 1,
+                v->hover == BTN_OVERLAY_BACK, 0, 0);
+    draw_button(v, dc, &kOverlayBtnRestart, L"再来一局", 1,
+                v->hover == BTN_OVERLAY_RESTART, 0, 0);
+    draw_button(v, dc, &kOverlayBtnNext, L"下一关卡", canNext,
+                v->hover == BTN_OVERLAY_NEXT, 1, RGB(66, 190, 120));
 }
 
 /* ---------------- 主界面与选关界面 ---------------- */
@@ -1969,23 +2019,19 @@ static void view_on_click(GameView* v, int x, int y)
     pt.x = x;
     pt.y = y;
 
-    if (hud.phase == PHASE_LEVEL_CLEAR) {
-        if (PtInRect(&kOverlayBtn, pt)) {
-            if (is_last_level(v, &hud)) {
-                /* 最后一关过关：按钮为「返回」，回到选关界面 */
-                v->screen = SCREEN_LEVEL_SELECT;
-                v->pendingLevel = -1;
-            } else {
-                controller_next_level(c);
-            }
+    if (hud.phase == PHASE_LEVEL_CLEAR || hud.phase == PHASE_GAME_OVER) {
+        if (PtInRect(&kOverlayBtnBack, pt)) {
+            v->screen = SCREEN_LEVEL_SELECT;
+            v->pendingLevel = -1;
             clear_transient(v);
             v->dirty = 1;
-        }
-        return;
-    }
-    if (hud.phase == PHASE_GAME_OVER) {
-        if (PtInRect(&kOverlayBtn, pt)) {
+        } else if (PtInRect(&kOverlayBtnRestart, pt)) {
             controller_restart_level(c);
+            clear_transient(v);
+            v->dirty = 1;
+        } else if (hud.phase == PHASE_LEVEL_CLEAR && !is_last_level(v, &hud) &&
+                   PtInRect(&kOverlayBtnNext, pt)) {
+            controller_next_level(c);
             clear_transient(v);
             v->dirty = 1;
         }

@@ -85,6 +85,8 @@ typedef struct {
     uint32_t seed;		//随机种子
     int goalColor;		//收集目标颜色（GemColor 0~4），goalCount<=0时忽略
     int goalCount;		//需要收集的颗数，<=0表示按原分数目标规则
+    int star2;			//2星边界（分数关为得分，收集关为收集颗数）；<=0时回退比例公式
+    int star3;			//3星边界（同上）；<=0时回退比例公式
 } LevelConfig;
 
 typedef enum {

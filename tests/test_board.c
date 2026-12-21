@@ -232,6 +232,53 @@ static void test_board_gravity(void)
     }
 }
 
+/*A-B6.2b:补位新生成宝石之间不直接形成三连（全空盘补位后全盘无三连且同 seed 复现）*/
+static void test_board_refill_no_new_three(void)
+{
+    BoardModel a;
+    BoardModel b;
+    BoardModel c;
+    int r, col;
+
+    for(uint32_t seed = 1u; seed <= 100u; seed++)
+    {
+        //全部 64 格为空，一次补位后所有格子都是新生成宝石
+        for(r = 0; r < BOARD_ROWS; r++)
+        {
+            for(col = 0; col < BOARD_COLS; col++)
+            {
+                a.grid[r][col].color = GEM_EMPTY;
+                a.grid[r][col].special = SPECIAL_NONE;
+            }
+        }
+        a.rng = seed;
+        board_apply_gravity_and_refill(&a);
+        TEST_ASSERT(board_has_three_in_a_row(&a) == 0);
+        TEST_ASSERT(a.rng != 0u);
+    }
+
+    //确定性：同初始盘面 + 同 rng 两次补位结果逐格一致
+    board_init(&b, 20261221u);
+    for(r = 0; r < BOARD_ROWS; r++)
+    {
+        for(col = 0; col < BOARD_COLS; col++)
+        {
+            if(((r + col) & 1) == 0)
+            {
+                b.grid[r][col].color = GEM_EMPTY;
+                b.grid[r][col].special = SPECIAL_NONE;
+            }
+        }
+    }
+    b.rng = 777u;
+    c = b;
+    board_apply_gravity_and_refill(&b);
+    board_apply_gravity_and_refill(&c);
+    TEST_ASSERT(board_same_cells(&b, &c) == 1);
+    TEST_ASSERT(b.rng == c.rng);
+    TEST_ASSERT(board_has_three_in_a_row(&b) >= 0);
+}
+
 /*A-B6.3:快照往返，且不改变 rng*/
 static void test_board_snapshot(void)
 {
@@ -460,6 +507,7 @@ void run_board_tests(void)
 {
     test_board_accessors();
     test_board_gravity();
+    test_board_refill_no_new_three();
     test_board_snapshot();
     test_board_dump_roundtrip();
     test_board_seed_reproducible();

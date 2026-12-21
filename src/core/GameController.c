@@ -451,12 +451,14 @@ void controller_finish_animation(GameController* c) {
 }
 
 /* 拓展功能：结算星级（1/2/3），只读：
-   分数目标关按最终得分与 targetScore 的比值；收集目标关按最终收集颗数与 goalCount 的比值；
-   同阈值：>=2 倍 3 星，>=1.5 倍 2 星，其余（含未达标）1 星；基准 <=0 时恒为 1 星 */
+   若关卡配置了 star2 / star3 边界（>0），则分数目标关以最终得分为值、收集目标关以最终收集颗数为值，
+   value >= star3 得 3 星，>= star2 得 2 星，否则 1 星；
+   未配置边界时回退原比例公式：按最终得分/收集颗数与基准值的比值（>=2 倍 3 星、>=1.5 倍 2 星、其余 1 星）。 */
 int controller_stars(const GameController* c) {
     long long target;
     long long value;
     int goalCount;
+    int star2, star3;
     if (c == NULL) {
         return 1;
     }
@@ -467,6 +469,17 @@ int controller_stars(const GameController* c) {
     } else {
         target = c->levels[c->level].targetScore;
         value = c->score;
+    }
+    star2 = c->levels[c->level].star2;
+    star3 = c->levels[c->level].star3;
+    if (star2 > 0 || star3 > 0) {
+        if (star3 > 0 && value >= star3) {
+            return 3;
+        }
+        if (star2 > 0 && value >= star2) {
+            return 2;
+        }
+        return 1;
     }
     if (target <= 0) {
         return 1;

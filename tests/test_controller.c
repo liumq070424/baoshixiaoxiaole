@@ -172,8 +172,7 @@ static void test_cascade_no_empty_and_total(void)
                 if (rep->stepCount >= 2) {
                     int i, sum = 0;
                     for (i = 0; i < rep->stepCount; i++) {
-                        int expCombo = i / 5 + 1;   /* 拓展积分：第1~5轮×1，第6~10轮×2… */
-                        if (expCombo > 5) expCombo = 5;
+                        int expCombo = (i + 1) > 5 ? 5 : (i + 1);   /* 连击倍率：第1轮×1、第2轮×2……第5轮封顶×5 */
                         TEST_ASSERT_EQ(i + 1, rep->steps[i].round);
                         TEST_ASSERT_EQ(expCombo, rep->steps[i].combo);
                         sum += rep->steps[i].score;
@@ -667,6 +666,34 @@ static void test_extension_stars(void)
         ctrl_set_board(c, kCornerBoard);
         TEST_ASSERT_EQ(1, controller_try_swap(c, ctrl_pos(0, 0), ctrl_pos(1, 0)));
         TEST_ASSERT_EQ(3, controller_stars(c));
+        controller_destroy(c);
+    }
+
+    /* 显式星级边界（star2/star3）：配置后按边界判定，不再使用比例公式 */
+    {
+        LevelConfig cfg = { "阈值关卡", 1000000, 10, 7u, 0, 0, 0, 0 };
+        GameController* c;
+
+        cfg.star2 = S; cfg.star3 = 2 * S;
+        c = controller_create(&cfg, 1);
+        ctrl_set_board(c, kCornerBoard);
+        TEST_ASSERT_EQ(1, controller_try_swap(c, ctrl_pos(0, 0), ctrl_pos(1, 0)));
+        TEST_ASSERT_EQ(S, controller_hud(c).score);
+        TEST_ASSERT_EQ(2, controller_stars(c));
+        controller_destroy(c);
+
+        cfg.star2 = S; cfg.star3 = S;
+        c = controller_create(&cfg, 1);
+        ctrl_set_board(c, kCornerBoard);
+        TEST_ASSERT_EQ(1, controller_try_swap(c, ctrl_pos(0, 0), ctrl_pos(1, 0)));
+        TEST_ASSERT_EQ(3, controller_stars(c));
+        controller_destroy(c);
+
+        cfg.star2 = S + 100; cfg.star3 = 2 * S + 100;
+        c = controller_create(&cfg, 1);
+        ctrl_set_board(c, kCornerBoard);
+        TEST_ASSERT_EQ(1, controller_try_swap(c, ctrl_pos(0, 0), ctrl_pos(1, 0)));
+        TEST_ASSERT_EQ(1, controller_stars(c));
         controller_destroy(c);
     }
 }
@@ -1366,6 +1393,35 @@ static void test_extension_collection_goal(void)
             TEST_ASSERT_EQ(expected, controller_hud(c).goalCollected);
             controller_destroy(c);
         }
+    }
+
+    /* 8) 显式星级边界：收集关按最终收集颗数与 star2/star3 边界判定 */
+    {
+        LevelConfig lv = { "收集阈值", 1000000, 1, 7u, GEM_RED, 1000, 3, 4 };
+        Pos a = { 0, 0 };
+        Pos b = { 1, 0 };
+        GameController* c = controller_create(&lv, 1);
+        TEST_ASSERT(c != NULL);
+        if (c == NULL) return;
+        ctrl_set_board(c, kCornerBoard);
+        TEST_ASSERT_EQ(1, controller_try_swap(c, a, b));
+        TEST_ASSERT_EQ(3, controller_hud(c).goalCollected);
+        TEST_ASSERT_EQ(2, controller_stars(c));   /* 3 >= star2(3) 且 < star3(4) */
+        controller_destroy(c);
+
+        lv.star2 = 3; lv.star3 = 3;
+        c = controller_create(&lv, 1);
+        ctrl_set_board(c, kCornerBoard);
+        TEST_ASSERT_EQ(1, controller_try_swap(c, a, b));
+        TEST_ASSERT_EQ(3, controller_stars(c));   /* 3 >= star3(3) */
+        controller_destroy(c);
+
+        lv.star2 = 4; lv.star3 = 5;
+        c = controller_create(&lv, 1);
+        ctrl_set_board(c, kCornerBoard);
+        TEST_ASSERT_EQ(1, controller_try_swap(c, a, b));
+        TEST_ASSERT_EQ(1, controller_stars(c));   /* 3 < star2(4) */
+        controller_destroy(c);
     }
 }
 
