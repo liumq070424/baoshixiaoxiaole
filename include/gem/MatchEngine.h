@@ -20,6 +20,12 @@ int match_is_rainbow_pair(const BoardModel* b, Pos a, Pos b2);
 //交换两颗相邻彩虹宝石并清空全屏64格，随后下落补充并继续普通级联；参数不满足时不修改棋盘，out->stepCount/totalScore置0
 void match_resolve_rainbow_swap(BoardModel* b, Pos a, Pos b2, CascadeResult* out);
 
+//拓展功能：特殊宝石组合（行/列/炸弹两两交换，不含彩虹）
+//判断a、b2是否相邻且两格都是行/列/炸弹宝石；是返回1，越界或不满足返回0；只读，不修改棋盘与rng
+int match_is_special_combo(const BoardModel* b, Pos a, Pos b2);
+//交换两颗相邻的非彩虹特殊宝石并按组合类型清第1轮，随后下落补充并从第2轮起普通级联；不满足时不改棋盘，out->stepCount/totalScore置0
+void match_resolve_special_combo(BoardModel* b, Pos a, Pos b2, CascadeResult* out);
+
 #ifdef __cplusplus
 }
 #endif

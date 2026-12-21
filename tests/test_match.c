@@ -517,6 +517,189 @@ static void test_rainbow_linkage(void) {
 	check_cascade_steps(&b, &cr);
 }
 
+//特殊宝石组合：match_is_special_combo只认相邻的两颗行/列/炸弹（不含彩虹）
+static void test_special_combo_validation(void) {
+	BoardModel b;
+	BoardState before, after;
+	CellSpec specs[] = {
+		{2, 2, GEM_RED, SPECIAL_LINE_H},
+		{2, 3, GEM_BLUE, SPECIAL_LINE_V},
+		{4, 4, GEM_GREEN, SPECIAL_BOMB},
+		{4, 5, GEM_RED, SPECIAL_BOMB},
+		{6, 1, GEM_RED, SPECIAL_LINE_H},
+		{6, 2, GEM_RED, SPECIAL_RAINBOW},
+		{1, 4, GEM_RED, SPECIAL_LINE_H},
+		{1, 5, GEM_BLUE, SPECIAL_BOMB}
+	};
+	Pos p22 = { 2, 2 }, p23 = { 2, 3 };
+	Pos p44 = { 4, 4 }, p45 = { 4, 5 };
+	Pos p61 = { 6, 1 }, p62 = { 6, 2 };
+	Pos p14 = { 1, 4 }, p15 = { 1, 5 };
+	Pos outOf = { -1, 0 };
+	match_load_board(&b, specs, 8);
+	b.rng = 123u;
+	before = board_snapshot(&b);
+	uint32_t rngBefore = b.rng;
+	TEST_ASSERT_EQ(1, match_is_special_combo(&b, p22, p23));	//线+线
+	TEST_ASSERT_EQ(1, match_is_special_combo(&b, p44, p45));	//炸弹+炸弹
+	TEST_ASSERT_EQ(1, match_is_special_combo(&b, p14, p15));	//线+炸弹
+	TEST_ASSERT_EQ(0, match_is_special_combo(&b, p22, p44));	//不相邻
+	TEST_ASSERT_EQ(0, match_is_special_combo(&b, p61, p62));	//彩虹不算组合
+	TEST_ASSERT_EQ(0, match_is_special_combo(&b, p22, outOf));	//越界
+	after = board_snapshot(&b);
+	TEST_ASSERT(memcmp(&before, &after, sizeof(BoardState)) == 0);
+	TEST_ASSERT_EQ(rngBefore, b.rng);
+}
+
+//线+线组合：交换后清 a 格整行 + b 格整列，共 15 格
+static void test_special_combo_line_line(void) {
+	BoardModel b;
+	CascadeResult cr;
+	CellSpec specs[] = {
+		{3, 2, GEM_RED, SPECIAL_LINE_H},
+		{3, 3, GEM_BLUE, SPECIAL_LINE_V}
+	};
+	Pos a = { 3, 2 };
+	Pos b2 = { 3, 3 };
+	match_load_board(&b, specs, 2);
+	b.rng = 1234u;
+	match_resolve_special_combo(&b, a, b2, &cr);
+	TEST_ASSERT(cr.stepCount >= 1);
+	TEST_ASSERT_EQ(1, cr.steps[0].round);
+	TEST_ASSERT_EQ(15, cr.steps[0].clearedCount);
+	TEST_ASSERT_EQ(150, cr.steps[0].score);
+	TEST_ASSERT_EQ(SPECIAL_LINE_V, cr.steps[0].before.cells[a.r][a.c].special);	//交换后a格是原来的列宝石
+	for (int c = 0; c < BOARD_COLS; c++) {
+		TEST_ASSERT(pos_index(cr.steps[0].cleared, 15, 3, c) >= 0);
+	}
+	for (int r = 0; r < BOARD_ROWS; r++) {
+		TEST_ASSERT(pos_index(cr.steps[0].cleared, 15, r, 3) >= 0);
+	}
+	check_cascade_steps(&b, &cr);
+}
+
+//线+炸弹组合：以交换后炸弹所在格为中心清 3 行 + 3 列，共 39 格
+static void test_special_combo_line_bomb(void) {
+	BoardModel b;
+	CascadeResult cr;
+	CellSpec specs[] = {
+		{4, 4, GEM_RED, SPECIAL_LINE_V},
+		{4, 5, GEM_BLUE, SPECIAL_BOMB}
+	};
+	Pos a = { 4, 4 };
+	Pos b2 = { 4, 5 };
+	match_load_board(&b, specs, 2);
+	b.rng = 222u;
+	match_resolve_special_combo(&b, a, b2, &cr);
+	TEST_ASSERT(cr.stepCount >= 1);
+	TEST_ASSERT_EQ(39, cr.steps[0].clearedCount);
+	TEST_ASSERT_EQ(390, cr.steps[0].score);
+	TEST_ASSERT(pos_index(cr.steps[0].cleared, 39, 3, 3) >= 0);
+	TEST_ASSERT(pos_index(cr.steps[0].cleared, 39, 5, 6) >= 0);
+	TEST_ASSERT(pos_index(cr.steps[0].cleared, 39, 4, 2) >= 0);
+	TEST_ASSERT(pos_index(cr.steps[0].cleared, 39, 2, 2) < 0);
+	check_cascade_steps(&b, &cr);
+}
+
+//炸弹+炸弹组合：以交换后 a 格为中心清 5×5（角落裁剪），共 25 格
+static void test_special_combo_bomb_bomb(void) {
+	BoardModel b;
+	CascadeResult cr;
+	CellSpec specs[] = {
+		{2, 2, GEM_RED, SPECIAL_BOMB},
+		{2, 3, GEM_BLUE, SPECIAL_BOMB}
+	};
+	Pos a = { 2, 2 };
+	Pos b2 = { 2, 3 };
+	match_load_board(&b, specs, 2);
+	b.rng = 333u;
+	match_resolve_special_combo(&b, a, b2, &cr);
+	TEST_ASSERT(cr.stepCount >= 1);
+	TEST_ASSERT_EQ(25, cr.steps[0].clearedCount);
+	TEST_ASSERT_EQ(250, cr.steps[0].score);
+	TEST_ASSERT(pos_index(cr.steps[0].cleared, 25, 0, 0) >= 0);
+	TEST_ASSERT(pos_index(cr.steps[0].cleared, 25, 4, 4) >= 0);
+	TEST_ASSERT(pos_index(cr.steps[0].cleared, 25, 5, 5) < 0);
+	check_cascade_steps(&b, &cr);
+}
+
+//组合第1轮波及到的其他特殊宝石照常触发：线+线清到一颗炸弹，多清 3×3
+static void test_special_combo_hits_bomb(void) {
+	BoardModel b;
+	CascadeResult cr;
+	CellSpec specs[] = {
+		{3, 2, GEM_RED, SPECIAL_LINE_H},
+		{3, 3, GEM_BLUE, SPECIAL_LINE_V},
+		{3, 5, GEM_GREEN, SPECIAL_BOMB}
+	};
+	Pos a = { 3, 2 };
+	Pos b2 = { 3, 3 };
+	match_load_board(&b, specs, 3);
+	b.rng = 444u;
+	match_resolve_special_combo(&b, a, b2, &cr);
+	TEST_ASSERT(cr.stepCount >= 1);
+	TEST_ASSERT_EQ(21, cr.steps[0].clearedCount);
+	TEST_ASSERT_EQ(210, cr.steps[0].score);
+	TEST_ASSERT(pos_index(cr.steps[0].cleared, 21, 2, 6) >= 0);
+	TEST_ASSERT(pos_index(cr.steps[0].cleared, 21, 4, 4) >= 0);
+	check_cascade_steps(&b, &cr);
+}
+
+//组合第1轮波及彩虹+行宝石：走彩虹联动，行宝石转普通宝石保留、不计入清除
+static void test_special_combo_rainbow_linkage(void) {
+	BoardModel b;
+	CascadeResult cr;
+	CellSpec specs[] = {
+		{3, 2, GEM_RED, SPECIAL_LINE_H},
+		{3, 3, GEM_BLUE, SPECIAL_LINE_V},
+		{3, 5, GEM_RED, SPECIAL_RAINBOW},
+		{3, 6, GEM_BLUE, SPECIAL_LINE_H}
+	};
+	Pos a = { 3, 2 };
+	Pos b2 = { 3, 3 };
+	match_load_board(&b, specs, 4);
+	b.rng = 555u;
+	match_resolve_special_combo(&b, a, b2, &cr);
+	TEST_ASSERT(cr.stepCount >= 1);
+	TEST_ASSERT_EQ(30, cr.steps[0].clearedCount);
+	TEST_ASSERT(pos_index(cr.steps[0].cleared, cr.steps[0].clearedCount, 3, 6) < 0);	//被联动转成普通宝石保留了
+	TEST_ASSERT(pos_index(cr.steps[0].cleared, cr.steps[0].clearedCount, 3, 5) >= 0);
+	TEST_ASSERT(pos_index(cr.steps[0].cleared, cr.steps[0].clearedCount, 1, 3) >= 0);
+	TEST_ASSERT_EQ(SPECIAL_LINE_H, cr.steps[0].before.cells[3][6].special);
+	check_cascade_steps(&b, &cr);
+}
+
+//非法组合：不动棋盘，输出清零
+static void test_special_combo_invalid(void) {
+	BoardModel b;
+	BoardState before, after;
+	CascadeResult cr;
+	CellSpec specs[] = {
+		{2, 2, GEM_RED, SPECIAL_LINE_H},
+		{2, 3, GEM_BLUE, SPECIAL_BOMB},
+		{5, 5, GEM_RED, SPECIAL_RAINBOW}
+	};
+	Pos a = { 2, 2 };
+	Pos b2 = { 2, 3 };
+	Pos far = { 5, 5 };
+	match_load_board(&b, specs, 3);
+	b.rng = 777u;
+	before = board_snapshot(&b);
+	cr.stepCount = 99;
+	cr.totalScore = 99;
+	match_resolve_special_combo(&b, a, far, &cr);	//不相邻
+	TEST_ASSERT_EQ(0, cr.stepCount);
+	TEST_ASSERT_EQ(0, cr.totalScore);
+	after = board_snapshot(&b);
+	TEST_ASSERT(memcmp(&before, &after, sizeof(BoardState)) == 0);
+	TEST_ASSERT_EQ(777u, b.rng);
+
+	match_resolve_special_combo(&b, a, b2, &cr);	//合法调用：线+炸弹
+	TEST_ASSERT(cr.stepCount >= 1);
+	TEST_ASSERT_EQ(39, cr.steps[0].clearedCount);
+	check_cascade_steps(&b, &cr);
+}
+
 void run_match_tests(void) {
 	test_horizontal_three();
 	test_vertical_three();
@@ -535,6 +718,13 @@ void run_match_tests(void) {
 	test_rainbow_pair();
 	test_rainbow_swap();
 	test_rainbow_linkage();
+	test_special_combo_validation();
+	test_special_combo_line_line();
+	test_special_combo_line_bomb();
+	test_special_combo_bomb_bomb();
+	test_special_combo_hits_bomb();
+	test_special_combo_rainbow_linkage();
+	test_special_combo_invalid();
 	test_hint_solution();
 	test_hint_no_solution();
 }
