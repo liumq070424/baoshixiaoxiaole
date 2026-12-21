@@ -314,7 +314,7 @@ static void test_undo_restores(void)
 /* ===== A-D5 用例 6：过关 / 失败判定 ===== */
 static void test_level_clear_and_game_over(void)
 {
-    LevelConfig level;
+    LevelConfig level = { 0 };
     GameController* c;
 
     /* 过关：目标分很小，一次合法交换就能达到 */
@@ -537,7 +537,7 @@ static void test_stress_random_walk(void)
 
     for (round = 0; round < 5; round++) {   /* 换 5 个开局盘面各走最多 100 步 */
         uint32_t seed;
-        LevelConfig lv;
+        LevelConfig lv = { 0 };
         GameController* c;
         int step;
 
@@ -603,7 +603,7 @@ static void test_extension_stars(void)
 {
     const int targets[] = { 0, -5 };
     int i, S;
-    LevelConfig lv;
+    LevelConfig lv = { 0 };
 
     /* 先用一次相同的合法交换拿到确定的得分 S */
     lv.name = "星级基准"; lv.targetScore = 1000000; lv.moves = 10; lv.seed = 7u;
@@ -1071,6 +1071,288 @@ static void test_extension_special_combo(void)
     controller_destroy(c);
 }
 
+/* ===== 拓展功能 06：收集目标关卡 ===== */
+
+/* 按公开规则从 TurnReport 统计一次回合清除的指定颜色颗数 */
+static int ctrl_count_report_color(const TurnReport* rep, int color)
+{
+    int total = 0;
+    for (int i = 0; i < rep->stepCount; i++) {
+        const CascadeStep* s = &rep->steps[i];
+        for (int k = 0; k < s->clearedCount; k++) {
+            Pos p = s->cleared[k];
+            if ((int)s->before.cells[p.r][p.c].color == color) {
+                total++;
+            }
+        }
+    }
+    return total;
+}
+
+static void test_extension_collection_goal(void)
+{
+    /* 1) 字段填充、计数、撤销、重开、自动洗牌保留计数 */
+    {
+        LevelConfig lv = { "收集", 1000000, 10, 7u, GEM_RED, 1000 };
+        GameController* c = controller_create(&lv, 1);
+        BoardState before;
+        HudState h0, h1, h2, h3;
+        Pos a = { 0, 0 };
+        Pos b = { 1, 0 };
+        int count;
+
+        TEST_ASSERT(c != NULL);
+        if (c == NULL) return;
+        h0 = controller_hud(c);
+        TEST_ASSERT_EQ(1000, h0.goalCount);
+        TEST_ASSERT_EQ(GEM_RED, h0.goalColor);
+        TEST_ASSERT_EQ(0, h0.goalCollected);
+
+        ctrl_set_board(c, kCornerBoard);
+        before = board_snapshot(controller_board(c));
+        TEST_ASSERT_EQ(1, controller_try_swap(c, a, b));
+        count = ctrl_count_report_color(controller_last_report(c), GEM_RED);
+        TEST_ASSERT(count > 0);
+        h1 = controller_hud(c);
+        TEST_ASSERT_EQ(count, h1.goalCollected);
+        TEST_ASSERT_EQ(PHASE_ANIMATING, h1.phase);
+
+        controller_finish_animation(c);
+        h2 = controller_hud(c);
+        TEST_ASSERT_EQ(PHASE_IDLE, h2.phase);
+        TEST_ASSERT_EQ(count, h2.goalCollected);
+
+        controller_undo(c);
+        h3 = controller_hud(c);
+        TEST_ASSERT_EQ(0, h3.goalCollected);
+        TEST_ASSERT_EQ(h0.score, h3.score);
+        TEST_ASSERT_EQ(h0.movesLeft, h3.movesLeft);
+        {
+            BoardState cur = board_snapshot(controller_board(c));
+            TEST_ASSERT(memcmp(&before, &cur, sizeof(BoardState)) == 0);
+        }
+
+        /* 自动洗牌不清零收集计数 */
+        TEST_ASSERT_EQ(1, controller_try_swap(c, a, b));
+        controller_finish_animation(c);
+        count = controller_hud(c).goalCollected;
+        TEST_ASSERT(count > 0);
+        ctrl_set_board(c, kNoMatchBoard);
+        controller_finish_animation(c);
+        TEST_ASSERT_EQ(PHASE_IDLE, controller_hud(c).phase);
+        TEST_ASSERT_EQ(count, controller_hud(c).goalCollected);
+
+        /* 重开清零 */
+        controller_restart_level(c);
+        TEST_ASSERT_EQ(0, controller_hud(c).goalCollected);
+        controller_destroy(c);
+    }
+
+    /* 2) 收集达标即过关（即使分数远低于 targetScore）；计数不封顶；恰好等于 goalCount 过关 */
+    {
+        LevelConfig lv = { "过关", 1000000, 10, 7u, GEM_RED, 1 };
+        GameController* c = controller_create(&lv, 1);
+        Pos a = { 0, 0 };
+        Pos b = { 1, 0 };
+        int count;
+
+        TEST_ASSERT(c != NULL);
+        if (c == NULL) return;
+        ctrl_set_board(c, kCornerBoard);
+        TEST_ASSERT_EQ(1, controller_try_swap(c, a, b));
+        controller_finish_animation(c);
+        TEST_ASSERT_EQ(PHASE_LEVEL_CLEAR, controller_hud(c).phase);
+        TEST_ASSERT(controller_hud(c).score < 1000000);
+        TEST_ASSERT(controller_hud(c).goalCollected >= 1);
+        controller_destroy(c);
+
+        /* 先用大目标探出同一盘面/seed 下的实际收集数，再用该数作为目标 */
+        {
+            LevelConfig probe = { "探", 1000000, 10, 7u, GEM_RED, 1000 };
+            GameController* pc = controller_create(&probe, 1);
+            ctrl_set_board(pc, kCornerBoard);
+            TEST_ASSERT_EQ(1, controller_try_swap(pc, a, b));
+            count = controller_hud(pc).goalCollected;
+            controller_destroy(pc);
+        }
+        TEST_ASSERT(count >= 3);
+
+        {
+            LevelConfig eq = { "恰好", 1000000, 10, 7u, GEM_RED, count };
+            c = controller_create(&eq, 1);
+            ctrl_set_board(c, kCornerBoard);
+            TEST_ASSERT_EQ(1, controller_try_swap(c, a, b));
+            TEST_ASSERT_EQ(count, controller_hud(c).goalCollected);
+            controller_finish_animation(c);
+            TEST_ASSERT_EQ(PHASE_LEVEL_CLEAR, controller_hud(c).phase);
+            controller_destroy(c);
+        }
+        {
+            LevelConfig over = { "超过", 1000000, 10, 7u, GEM_RED, count - 1 };
+            c = controller_create(&over, 1);
+            ctrl_set_board(c, kCornerBoard);
+            TEST_ASSERT_EQ(1, controller_try_swap(c, a, b));
+            TEST_ASSERT_EQ(count, controller_hud(c).goalCollected);
+            TEST_ASSERT(controller_hud(c).goalCollected > controller_hud(c).goalCount);
+            controller_finish_animation(c);
+            TEST_ASSERT_EQ(PHASE_LEVEL_CLEAR, controller_hud(c).phase);
+            controller_destroy(c);
+        }
+    }
+
+    /* 3) 收集未达标且步数用完：即使分数超过 targetScore 也判失败 */
+    {
+        LevelConfig lv = { "失败", 1, 1, 7u, GEM_RED, 1000 };
+        GameController* c = controller_create(&lv, 1);
+        Pos a = { 0, 0 };
+        Pos b = { 1, 0 };
+
+        TEST_ASSERT(c != NULL);
+        if (c == NULL) return;
+        ctrl_set_board(c, kCornerBoard);
+        TEST_ASSERT_EQ(1, controller_try_swap(c, a, b));
+        TEST_ASSERT(controller_hud(c).score >= 1);
+        TEST_ASSERT(controller_hud(c).goalCollected > 0);
+        controller_finish_animation(c);
+        TEST_ASSERT_EQ(PHASE_GAME_OVER, controller_hud(c).phase);
+        controller_destroy(c);
+    }
+
+    /* 4) 分数目标关兼容：旧式 4 字段初始化补 0，HUD 三个字段为 0，行为不变 */
+    {
+        LevelConfig lv = { "分数", 1000, 10, 7u };
+        GameController* c = controller_create(&lv, 1);
+        Pos a = { 0, 0 };
+        Pos b = { 1, 0 };
+        HudState h;
+
+        TEST_ASSERT(c != NULL);
+        if (c == NULL) return;
+        ctrl_set_board(c, kCornerBoard);
+        TEST_ASSERT_EQ(1, controller_try_swap(c, a, b));
+        h = controller_hud(c);
+        TEST_ASSERT_EQ(0, h.goalCount);
+        TEST_ASSERT_EQ(0, h.goalColor);
+        TEST_ASSERT_EQ(0, h.goalCollected);
+        TEST_ASSERT(h.score < 1000);
+        controller_finish_animation(c);
+        TEST_ASSERT_EQ(PHASE_IDLE, controller_hud(c).phase);
+        controller_destroy(c);
+    }
+
+    /* 5) 切关 / 重新开始清零并按新关卡配置：next_level 后取第二关的 goalColor / goalCount */
+    {
+        LevelConfig levels[2] = {
+            { "第1关", 1000000, 10, 7u, GEM_RED, 1 },
+            { "第2关", 1000000, 10, 9u, GEM_BLUE, 50 }
+        };
+        GameController* c = controller_create(levels, 2);
+        Pos a = { 0, 0 };
+        Pos b = { 1, 0 };
+        HudState h;
+
+        TEST_ASSERT(c != NULL);
+        if (c == NULL) return;
+        ctrl_set_board(c, kCornerBoard);
+        TEST_ASSERT_EQ(1, controller_try_swap(c, a, b));
+        controller_finish_animation(c);
+        TEST_ASSERT_EQ(PHASE_LEVEL_CLEAR, controller_hud(c).phase);
+        TEST_ASSERT(controller_hud(c).goalCollected > 0);
+
+        controller_next_level(c);
+        h = controller_hud(c);
+        TEST_ASSERT_EQ(1, h.level);
+        TEST_ASSERT_EQ(0, h.goalCollected);
+        TEST_ASSERT_EQ(GEM_BLUE, h.goalColor);
+        TEST_ASSERT_EQ(50, h.goalCount);
+        TEST_ASSERT_EQ(PHASE_IDLE, h.phase);
+
+        controller_start_level(c, 0);
+        h = controller_hud(c);
+        TEST_ASSERT_EQ(0, h.goalCollected);
+        TEST_ASSERT_EQ(GEM_RED, h.goalColor);
+        TEST_ASSERT_EQ(1, h.goalCount);
+        controller_destroy(c);
+    }
+
+    /* 6) goalColor 越界按红色处理 */
+    {
+        LevelConfig lv = { "越界色", 1000000, 10, 7u, 99, 1 };
+        GameController* c = controller_create(&lv, 1);
+        Pos a = { 0, 0 };
+        Pos b = { 1, 0 };
+
+        TEST_ASSERT(c != NULL);
+        if (c == NULL) return;
+        TEST_ASSERT_EQ(GEM_RED, controller_hud(c).goalColor);
+        ctrl_set_board(c, kCornerBoard);
+        TEST_ASSERT_EQ(1, controller_try_swap(c, a, b));
+        controller_finish_animation(c);
+        TEST_ASSERT_EQ(PHASE_LEVEL_CLEAR, controller_hud(c).phase);
+        controller_destroy(c);
+    }
+
+    /* 7) 组合交换与双彩虹交换同样按 steps 计数 */
+    {
+        LevelConfig combo = { "组合计数", 1000000, 10, 7u, GEM_GREEN, 1000 };
+        GameController* c = controller_create(&combo, 1);
+        BoardModel* b = (BoardModel*)controller_board(c);
+        Pos p33 = { 3, 3 };
+        Pos p34 = { 3, 4 };
+        Gem g;
+        int color, expected;
+
+        TEST_ASSERT(c != NULL);
+        if (c == NULL) return;
+        ctrl_set_board(c, kNoMatchBoard);
+        g = *board_at(b, 3, 3); color = g.color; g.special = SPECIAL_LINE_H; board_set(b, p33, g);
+        g = *board_at(b, 3, 4); g.special = SPECIAL_BOMB; board_set(b, p34, g);
+        {
+            LevelConfig lv2 = { "组合计数", 1000000, 10, 7u, color, 1000 };
+            controller_destroy(c);
+            c = controller_create(&lv2, 1);
+            ctrl_set_board(c, kNoMatchBoard);
+            b = (BoardModel*)controller_board(c);
+            g = *board_at(b, 3, 3); g.special = SPECIAL_LINE_H; board_set(b, p33, g);
+            g = *board_at(b, 3, 4); g.special = SPECIAL_BOMB; board_set(b, p34, g);
+        }
+        TEST_ASSERT_EQ(1, controller_try_swap(c, p33, p34));
+        expected = ctrl_count_report_color(controller_last_report(c), color);
+        TEST_ASSERT(expected > 0);
+        TEST_ASSERT_EQ(expected, controller_hud(c).goalCollected);
+        controller_destroy(c);
+
+        {
+            LevelConfig rr = { "双彩虹计数", 1000000, 10, 7u, GEM_RED, 1000 };
+            Pos p00 = { 0, 0 };
+            Pos p01 = { 0, 1 };
+            int round1 = 0;
+            const TurnReport* rep;
+
+            c = controller_create(&rr, 1);
+            TEST_ASSERT(c != NULL);
+            ctrl_set_board(c, kNoMatchBoard);
+            b = (BoardModel*)controller_board(c);
+            g = *board_at(b, 0, 0); g.special = SPECIAL_RAINBOW; board_set(b, p00, g);
+            g = *board_at(b, 0, 1); g.special = SPECIAL_RAINBOW; board_set(b, p01, g);
+            TEST_ASSERT_EQ(1, controller_try_swap(c, p00, p01));
+            rep = controller_last_report(c);
+            TEST_ASSERT(rep->stepCount >= 1);
+            for (int k = 0; k < rep->steps[0].clearedCount; k++) {
+                Pos p = rep->steps[0].cleared[k];
+                if ((int)rep->steps[0].before.cells[p.r][p.c].color == GEM_RED) {
+                    round1++;
+                }
+            }
+            TEST_ASSERT(round1 > 0);
+            expected = ctrl_count_report_color(rep, GEM_RED);
+            TEST_ASSERT(expected >= round1);
+            TEST_ASSERT_EQ(expected, controller_hud(c).goalCollected);
+            controller_destroy(c);
+        }
+    }
+}
+
 void run_controller_tests(void)
 {
     test_invalid_swap();
@@ -1090,4 +1372,5 @@ void run_controller_tests(void)
     test_extension_rainbow_linkage();
     test_extension_auto_shuffle();
     test_extension_special_combo();
+    test_extension_collection_goal();
 }

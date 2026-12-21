@@ -340,6 +340,14 @@ static void wappend_int(wchar_t* dst, size_t cap, int value)
     wappend(dst, cap, out);
 }
 
+/* 拓展功能06：收集目标颜色名称（按 GemColor 下标，越界按红色） */
+static const wchar_t* goal_color_name(int color)
+{
+    static const wchar_t* kNames[5] = { L"红色", L"绿色", L"黄色", L"紫色", L"蓝色" };
+    if (color < 0 || color > 4) color = 0;
+    return kNames[color];
+}
+
 static int pos_equal(Pos a, Pos b)
 {
     return a.r == b.r && a.c == b.c;
@@ -1018,11 +1026,20 @@ static void draw_hud(GameView* v, HDC dc, const HudState* hud)
     draw_text(dc, v->fontTitle, dimmed(v, RGB(255, 236, 170)), buf,
               28, 14, 130, 32, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
-    /* 分数 */
-    wcopy(buf, 128, L"分数 ");
-    wappend_int(buf, 128, hud->score);
-    wappend(buf, 128, L" / ");
-    wappend_int(buf, 128, hud->target);
+    /* 分数 / 收集进度（拓展功能06） */
+    if (hud->goalCount > 0) {
+        wcopy(buf, 128, L"收集 ");
+        wappend(buf, 128, goal_color_name(hud->goalColor));
+        wappend(buf, 128, L" ");
+        wappend_int(buf, 128, hud->goalCollected);
+        wappend(buf, 128, L" / ");
+        wappend_int(buf, 128, hud->goalCount);
+    } else {
+        wcopy(buf, 128, L"分数 ");
+        wappend_int(buf, 128, hud->score);
+        wappend(buf, 128, L" / ");
+        wappend_int(buf, 128, hud->target);
+    }
     draw_text(dc, v->fontNormal, dimmed(v, RGB(232, 238, 250)), buf,
               164, 16, 240, 30, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
@@ -1045,7 +1062,11 @@ static void draw_hud(GameView* v, HDC dc, const HudState* hud)
     /* 目标进度条 */
     fill_round_rect(dc, barX, barY, barX + barW, barY + barH, 8,
                     dimmed(v, RGB(24, 28, 44)), dimmed(v, RGB(76, 90, 130)), 1);
-    ratio = (hud->target > 0) ? (double)hud->score / (double)hud->target : 0.0;
+    if (hud->goalCount > 0) {
+        ratio = (double)hud->goalCollected / (double)hud->goalCount;
+    } else {
+        ratio = (hud->target > 0) ? (double)hud->score / (double)hud->target : 0.0;
+    }
     ratio = clamp01(ratio);
     fillW = (int)((barW - 4) * ratio + 0.5);
     if (fillW > 0) {
@@ -1124,7 +1145,11 @@ static void draw_overlay(GameView* v, HDC dc, const HudState* hud)
         accent = RGB(66, 190, 120);
     } else {
         wcopy(title, 32, L"挑战失败");
-        wcopy(sub, 128, L"步数已用完，未达到目标分数");
+        if (hud->goalCount > 0) {
+            wcopy(sub, 128, L"步数已用完，未完成收集目标");
+        } else {
+            wcopy(sub, 128, L"步数已用完，未达到目标分数");
+        }
         btnLabel = L"重开本关";
         accent = RGB(225, 95, 95);
     }
@@ -1236,9 +1261,17 @@ static void draw_level_select(GameView* v, HDC dc)
         draw_text(dc, v->fontButton, nameCol, nameBuf,
                   rc.left + 10, rc.top + 7, rc.right - rc.left - 20, 32,
                   DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-        wcopy(buf, 64, L"目标 ");
-        wappend_int(buf, 64, lv->targetScore);
-        wappend(buf, 64, L" 分");
+        if (lv->goalCount > 0) {
+            wcopy(buf, 64, L"收集 ");
+            wappend(buf, 64, goal_color_name(lv->goalColor));
+            wappend(buf, 64, L" ");
+            wappend_int(buf, 64, lv->goalCount);
+            wappend(buf, 64, L" 颗");
+        } else {
+            wcopy(buf, 64, L"目标 ");
+            wappend_int(buf, 64, lv->targetScore);
+            wappend(buf, 64, L" 分");
+        }
         draw_text(dc, v->fontSmall, dimmed(v, RGB(214, 222, 240)), buf,
                   rc.left + 8, rc.top + 42, rc.right - rc.left - 16, 26,
                   DT_CENTER | DT_VCENTER | DT_SINGLELINE);
@@ -1543,9 +1576,14 @@ static void view_on_click(GameView* v, int x, int y)
 
     /* 三个功能按钮 */
     if (PtInRect(&kBtnUndo, pt)) {
+        int hadUndo;
         controller_undo(c);
         clear_transient(v);
-        set_status(v, L"已撤销上一步", 1800);
+        {
+            HudState after = controller_hud(c);
+            hadUndo = (after.score != hud.score || after.movesLeft != hud.movesLeft);
+        }
+        set_status(v, hadUndo ? L"已撤销上一步" : L"没有可撤销的步骤", 1800);
         v->dirty = 1;
         return;
     }
