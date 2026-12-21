@@ -83,6 +83,8 @@ typedef struct {
     int targetScore;	//过关分数
     int moves;			//步数
     uint32_t seed;		//随机种子
+    int goalColor;		//收集目标颜色（GemColor），goalCount<=0时忽略
+    int goalCount;		//需要收集的颗数，<=0表示按原分数目标规则
 } LevelConfig;
 
 typedef enum {
@@ -97,6 +99,9 @@ typedef struct {
     int movesLeft;
     Phase phase;
     Pos selected;	//当前选中的格，未选中为{-1,-1}
+    int goalColor;		//收集目标颜色（GemColor），goalCount<=0时忽略
+    int goalCount;		//需要收集的颗数，<=0表示分数目标关
+    int goalCollected;	//当前已收集的颗数
 } HudState;
 
 typedef enum {
