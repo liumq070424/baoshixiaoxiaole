@@ -1067,7 +1067,7 @@ static void test_special_combo_invalid_alt(void) {
 	check_cascade_steps(&b, &cr);
 }
 
-//新生成宝石规则：全部由补位新宝石组成的三连不消除，混有原有宝石的三连正常消除
+//新生成宝石规则：补位生成时新宝石之间不直接形成三连；与原有宝石组成的混合三连正常消除；级联结束盘面无残留三连
 static void test_new_generated_match_rule(void) {
 	BoardModel b;
 	CascadeResult cr;
@@ -1077,22 +1077,17 @@ static void test_new_generated_match_rule(void) {
 		{0, 1, GEM_RED, SPECIAL_NONE}, {0, 2, GEM_RED, SPECIAL_NONE}
 	};
 
-	// 1) 第 1 轮清掉第 0 列底部红色三连，顶部补位 3 颗新宝石恰好同色（与原有宝石无关）→ 不消除
+	// 1) 第 1 轮清掉第 0 列底部红色三连，顶部补位 3 颗新宝石：不会三颗同色（避免纯新三连），盘面无残留匹配
 	match_load_board(&b, specs, 5);
 	match_find(&b, &mr);
 	TEST_ASSERT_EQ(1, mr.groupCount);
-	b.rng = 14u;
+	b.rng = 1u;
 	match_resolve_cascade(&b, &cr);
 	TEST_ASSERT_EQ(1, cr.stepCount);
-	TEST_ASSERT_EQ(1, cr.steps[0].after.cells[0][0].color);
-	TEST_ASSERT_EQ(1, cr.steps[0].after.cells[1][0].color);
-	TEST_ASSERT_EQ(1, cr.steps[0].after.cells[2][0].color);
+	TEST_ASSERT(!(cr.steps[0].after.cells[0][0].color == cr.steps[0].after.cells[1][0].color &&
+	              cr.steps[0].after.cells[1][0].color == cr.steps[0].after.cells[2][0].color));
 	match_find(&b, &mr);
-	TEST_ASSERT_EQ(1, mr.groupCount);	// 盘面上仍存在这个纯新三连，但不会被消除
-	for (int i = 0; i < mr.groups[0].cellCount; i++) {
-		TEST_ASSERT_EQ(0, mr.groups[0].cells[i].c);
-		TEST_ASSERT(mr.groups[0].cells[i].r <= 2);
-	}
+	TEST_ASSERT_EQ(0, mr.groupCount);
 
 	// 2) 顶部新宝石 (0,0) 为红色，与原有 (0,1)、(0,2) 两格红色组成混合三连 → 第 2 轮正常消除
 	match_load_board(&b, specs, 5);
@@ -1105,6 +1100,17 @@ static void test_new_generated_match_rule(void) {
 	TEST_ASSERT(pos_index(cr.steps[1].cleared, 3, 0, 1) >= 0);
 	TEST_ASSERT(pos_index(cr.steps[1].cleared, 3, 0, 2) >= 0);
 	check_cascade_steps(&b, &cr);
+	match_find(&b, &mr);
+	TEST_ASSERT_EQ(0, mr.groupCount);
+
+	// 3) 多 seed 性质：级联结束后盘面不再残留任何可消除的三连
+	for (unsigned seed = 1u; seed <= 100u; seed++) {
+		match_load_board(&b, specs, 5);
+		b.rng = seed;
+		match_resolve_cascade(&b, &cr);
+		match_find(&b, &mr);
+		TEST_ASSERT_EQ(0, mr.groupCount);
+	}
 }
 
 void run_match_tests(void) {
