@@ -1156,6 +1156,13 @@ static void draw_side_panel(GameView* v, HDC dc, const HudState* hud)
     draw_button(v, dc, &kBtnGameBack, L"返回选关", enabled, v->hover == BTN_BACK, 0, 0);
 }
 
+/* 当前是不是最后一关（关卡下标从 0 开始） */
+static int is_last_level(const GameView* v, const HudState* hud)
+{
+    if (!v || !hud) return 1;
+    return hud->level >= v->levelCount - 1;
+}
+
 static void draw_overlay(GameView* v, HDC dc, const HudState* hud)
 {
     wchar_t title[32];
@@ -1172,7 +1179,7 @@ static void draw_overlay(GameView* v, HDC dc, const HudState* hud)
         wappend_int(sub, 128, hud->score);
         wappend(sub, 128, L" / 目标 ");
         wappend_int(sub, 128, hud->target);
-        btnLabel = L"下一关";
+        btnLabel = is_last_level(v, hud) ? L"返回" : L"下一关";
         accent = RGB(66, 190, 120);
     } else {
         wcopy(title, 32, L"挑战失败");
@@ -1783,7 +1790,13 @@ static void view_on_click(GameView* v, int x, int y)
 
     if (hud.phase == PHASE_LEVEL_CLEAR) {
         if (PtInRect(&kOverlayBtn, pt)) {
-            controller_next_level(c);
+            if (is_last_level(v, &hud)) {
+                /* 最后一关过关：按钮为「返回」，回到选关界面 */
+                v->screen = SCREEN_LEVEL_SELECT;
+                v->pendingLevel = -1;
+            } else {
+                controller_next_level(c);
+            }
             clear_transient(v);
             v->dirty = 1;
         }
