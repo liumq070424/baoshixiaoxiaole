@@ -430,25 +430,23 @@ int controller_try_swap(GameController* c, Pos a, Pos b) {
     return 1;
 }
 
-/* B-D2:View 播完动画后调用：清空报告，并按当前分数/步数决定下一阶段 */
+/* B-D2:View 播完动画后调用：清空报告，并按当前分数/步数决定下一阶段。
+   关卡结束规则：步数用尽（movesLeft <= 0）时才结束关卡并结算等级；
+   届时有完成目标（收集关看收集数、分数关看得分）进入 PHASE_LEVEL_CLEAR，否则 PHASE_GAME_OVER；
+   星级/等级由 controller_stars 按最终得分与目标分比值划分。 */
 void controller_finish_animation(GameController* c) {
-    int goalCount;
-    int cleared;
     if (c == NULL) {
         return;
     }
     report_clear(&c->lastReport);   /* 报告用完就清掉，kind 回到 TURN_NONE */
-    /* 拓展功能06：收集目标关按累计收集数判定，分数目标关保持原分数判定 */
-    goalCount = ctrl_goal_count(c);
-    cleared = (goalCount > 0) ? (c->goalCollected >= goalCount)
-                              : (c->score >= c->levels[c->level].targetScore);
-    if (cleared) {
-        c->phase = PHASE_LEVEL_CLEAR;   /* 达标优先判过关（步数正好用完也算过关） */
-    } else if (c->movesLeft <= 0) {
-        c->phase = PHASE_GAME_OVER;     /* 没达标且步数用完：失败 */
+    if (c->movesLeft <= 0) {
+        int goalCount = ctrl_goal_count(c);
+        int cleared = (goalCount > 0) ? (c->goalCollected >= goalCount)
+                                      : (c->score >= c->levels[c->level].targetScore);
+        c->phase = cleared ? PHASE_LEVEL_CLEAR : PHASE_GAME_OVER;
     } else {
         ctrl_ensure_legal_move(c);      /* 拓展功能04：回到空闲前，无合法交换则自动洗牌 */
-        c->phase = PHASE_IDLE;          /* 都没到：回到空闲，继续玩 */
+        c->phase = PHASE_IDLE;          /* 步数未尽：回到空闲继续游戏 */
     }
 }
 
