@@ -1,0 +1,1 @@
+trials_per_level=500 total_trials=1500 total_moves=30000 total_rounds=60295 new_gems=275956 mixed_groups_in_refill=41038 pure_new_groups=0 anomalies=0
