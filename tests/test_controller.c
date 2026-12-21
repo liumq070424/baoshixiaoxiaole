@@ -1175,6 +1175,8 @@ static void test_extension_collection_goal(void)
         TEST_ASSERT_EQ(PHASE_LEVEL_CLEAR, controller_hud(c).phase);
         TEST_ASSERT(controller_hud(c).score < 1000000);
         TEST_ASSERT(controller_hud(c).goalCollected >= 1);
+        /* 收集关等级按消除目标色颗数与 goalCount 的比值：3 颗 / 目标 1 颗 >= 2 倍 → 3 星 */
+        TEST_ASSERT_EQ(3, controller_stars(c));
         controller_destroy(c);
 
         /* 先用大目标探出同一盘面/seed 下的实际收集数，再用该数作为目标 */
@@ -1196,6 +1198,7 @@ static void test_extension_collection_goal(void)
             TEST_ASSERT_EQ(count, controller_hud(c).goalCollected);
             controller_finish_animation(c);
             TEST_ASSERT_EQ(PHASE_LEVEL_CLEAR, controller_hud(c).phase);
+            TEST_ASSERT_EQ(1, controller_stars(c));   /* 恰好 1 倍目标：1 星 */
             controller_destroy(c);
         }
         {
@@ -1207,6 +1210,7 @@ static void test_extension_collection_goal(void)
             TEST_ASSERT(controller_hud(c).goalCollected > controller_hud(c).goalCount);
             controller_finish_animation(c);
             TEST_ASSERT_EQ(PHASE_LEVEL_CLEAR, controller_hud(c).phase);
+            TEST_ASSERT_EQ(2, controller_stars(c));   /* count/count-1 = 1.5 倍：2 星 */
             controller_destroy(c);
         }
     }
@@ -1226,6 +1230,7 @@ static void test_extension_collection_goal(void)
         TEST_ASSERT(controller_hud(c).goalCollected > 0);
         controller_finish_animation(c);
         TEST_ASSERT_EQ(PHASE_GAME_OVER, controller_hud(c).phase);
+        TEST_ASSERT_EQ(1, controller_stars(c));   /* 未达标：1 星 */
         controller_destroy(c);
     }
 

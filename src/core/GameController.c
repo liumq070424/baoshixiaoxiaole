@@ -450,22 +450,31 @@ void controller_finish_animation(GameController* c) {
     }
 }
 
-/* 拓展功能：结算星级（1/2/3），只读；未达标或 target<=0 均为 1 星 */
+/* 拓展功能：结算星级（1/2/3），只读：
+   分数目标关按最终得分与 targetScore 的比值；收集目标关按最终收集颗数与 goalCount 的比值；
+   同阈值：>=2 倍 3 星，>=1.5 倍 2 星，其余（含未达标）1 星；基准 <=0 时恒为 1 星 */
 int controller_stars(const GameController* c) {
     long long target;
-    long long score;
+    long long value;
+    int goalCount;
     if (c == NULL) {
         return 1;
     }
-    target = c->levels[c->level].targetScore;
-    score = c->score;
+    goalCount = ctrl_goal_count(c);
+    if (goalCount > 0) {
+        target = goalCount;
+        value = c->goalCollected;
+    } else {
+        target = c->levels[c->level].targetScore;
+        value = c->score;
+    }
     if (target <= 0) {
         return 1;
     }
-    if (score >= 2 * target) {
+    if (value >= 2 * target) {
         return 3;
     }
-    if (score * 2 >= 3 * target) {
+    if (value * 2 >= 3 * target) {
         return 2;
     }
     return 1;
