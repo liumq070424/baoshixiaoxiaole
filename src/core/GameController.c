@@ -59,6 +59,37 @@ struct GameController {
     UndoStack undo;         /* 撤销栈（A-D1） */
     TurnReport lastReport;  /* 最近一回合报告 */
 };
+
+/* ===== 拓展功能 04：自动洗牌（docs/拓展功能/04-自动洗牌.md） ===== */
+#define SHUFFLE_MAX_TRIES 100   /* 重排次数上限，防止极端情况下死循环 */
+
+/* 当前盘面是否存在合法交换：原样转调 match_find_hint（只读，不动棋盘与 rng） */
+static int ctrl_has_legal_move(const GameController* c)
+{
+    Pos a, b;
+    return match_find_hint(&c->board, &a, &b);
+}
+
+/* 盘面无合法交换时自动重排盘面：
+   把棋盘 rng 推进一步作为新种子，调用 board_init 重排，直到新盘面有合法交换
+   （最多尝试 SHUFFLE_MAX_TRIES 次，仍找不到就保留最后一次的重排结果）；
+   洗牌不扣步数、不改分数，洗牌前的撤销记录全部作废 */
+static void ctrl_ensure_legal_move(GameController* c)
+{
+    int tries;
+
+    if (ctrl_has_legal_move(c)) {
+        return;   /* 有解：不做任何事 */
+    }
+    for (tries = 0; tries < SHUFFLE_MAX_TRIES; tries++) {
+        uint32_t seed = c->board.rng * 1664525u + 1013904223u;   /* 推进棋盘 rng 一步 */
+        board_init(&c->board, seed);                              /* 用新种子重排盘面 */
+        if (ctrl_has_legal_move(c)) {
+            break;   /* 洗出一个有解的盘面，结束重排 */
+        }
+    }
+    undo_clear(&c->undo);   /* 洗牌前的撤销记录作废 */
+}
 GameController* controller_create(const LevelConfig* levels, int levelCount) {
     GameController* c;
     int i;
@@ -103,6 +134,7 @@ void controller_start_level(GameController* c, int idx) {
     }
     c->level = idx;
     board_init(&c->board,c->levels[idx].seed);/*用本关 seed生成新盘面*/
+    ctrl_ensure_legal_move(c);/*拓展功能04：初始盘面无合法交换时自动洗牌*/
     c->score = 0;
     c->movesLeft = c->levels[idx].moves;
     c->phase = PHASE_IDLE;
@@ -321,6 +353,7 @@ void controller_finish_animation(GameController* c) {
     } else if (c->movesLeft <= 0) {
         c->phase = PHASE_GAME_OVER;     /* 没达标且步数用完：失败 */
     } else {
+        ctrl_ensure_legal_move(c);      /* 拓展功能04：回到空闲前，无合法交换则自动洗牌 */
         c->phase = PHASE_IDLE;          /* 都没到：回到空闲，继续玩 */
     }
 }
