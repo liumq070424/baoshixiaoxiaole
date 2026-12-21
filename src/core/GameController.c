@@ -297,6 +297,35 @@ int controller_try_swap(GameController* c, Pos a, Pos b) {
         return 1;
     }
 
+    /* 0) 拓展功能05：两颗相邻的行/列/炸弹宝石组合交换，即使不构成普通三连也判合法 */
+    if (match_is_special_combo(&c->board, a, b)) {
+        entry.board = before;
+        entry.score = c->score;
+        entry.movesLeft = c->movesLeft;
+        undo_push(&c->undo, entry);
+
+        match_resolve_special_combo(&c->board, a, b, &cas);
+
+        c->score += cas.totalScore;
+        c->movesLeft--;
+
+        report_clear(&c->lastReport);
+        c->lastReport.kind = TURN_DONE;
+        c->lastReport.a = a;
+        c->lastReport.b = b;
+        c->lastReport.boardBefore = before;
+        c->lastReport.gained = cas.totalScore;
+        c->lastReport.stepCount = cas.stepCount;
+        for (int i = 0; i < cas.stepCount; i++) {
+            c->lastReport.steps[i] = cas.steps[i];
+        }
+
+        c->phase = PHASE_ANIMATING;
+        c->selected.r = -1;
+        c->selected.c = -1;
+        return 1;
+    }
+
     /* 1) 在副本上试交换并扫描：match_find 只读，不改副本的 rng */
     copy = c->board;
     board_swap(&copy, a, b);

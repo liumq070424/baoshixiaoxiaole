@@ -513,6 +513,150 @@ void match_resolve_rainbow_swap(BoardModel* b, Pos a, Pos b2, CascadeResult* out
 	}
 }
 
+//拓展功能05：是否为可参与组合的行/列/炸弹宝石（不含彩虹）
+static int match_is_combo_special(Special sp) {
+	return sp == SPECIAL_LINE_H || sp == SPECIAL_LINE_V || sp == SPECIAL_BOMB;
+}
+
+int match_is_special_combo(const BoardModel* b, Pos a, Pos b2) {//两颗相邻非彩虹特殊宝石返回1；只读
+	if (!b) {
+		return 0;
+	}
+	if (!board_in_bounds(a.r, a.c) || !board_in_bounds(b2.r, b2.c)) {
+		return 0;
+	}
+	if (!board_are_adjacent(a, b2)) {
+		return 0;
+	}
+	return match_is_combo_special((Special)b->grid[a.r][a.c].special) &&
+	       match_is_combo_special((Special)b->grid[b2.r][b2.c].special);
+}
+
+//拓展功能05：按组合类型标记第1轮要清除的格（参与组合的两格事先已标记，不会再入队扩散）
+static void match_mark_combo(ClearCtx* ctx, Special sa, Special sb, Pos a, Pos b2) {
+	if ((sa == SPECIAL_LINE_H || sa == SPECIAL_LINE_V) &&
+	    (sb == SPECIAL_LINE_H || sb == SPECIAL_LINE_V)) {
+		//线 + 线：a 格所在整行 + b2 格所在整列
+		for (int c = 0; c < BOARD_COLS; c++) {
+			match_mark_cell(ctx, a.r, c);
+		}
+		for (int r = 0; r < BOARD_ROWS; r++) {
+			match_mark_cell(ctx, r, b2.c);
+		}
+	}
+	else if (sa == SPECIAL_BOMB && sb == SPECIAL_BOMB) {
+		//炸弹 + 炸弹：以交换后的 a 格为中心清 5×5
+		for (int dr = -2; dr <= 2; dr++) {
+			for (int dc = -2; dc <= 2; dc++) {
+				match_mark_cell(ctx, a.r + dr, a.c + dc);
+			}
+		}
+	}
+	else {
+		//线 + 炸弹：以交换后炸弹所在格为中心，清 3 整行 + 3 整列
+		Pos center = (sa == SPECIAL_BOMB) ? a : b2;
+		for (int r = center.r - 1; r <= center.r + 1; r++) {
+			if (r < 0 || r >= BOARD_ROWS) {
+				continue;
+			}
+			for (int c = 0; c < BOARD_COLS; c++) {
+				match_mark_cell(ctx, r, c);
+			}
+		}
+		for (int c = center.c - 1; c <= center.c + 1; c++) {
+			if (c < 0 || c >= BOARD_COLS) {
+				continue;
+			}
+			for (int r = 0; r < BOARD_ROWS; r++) {
+				match_mark_cell(ctx, r, c);
+			}
+		}
+	}
+}
+
+void match_resolve_special_combo(BoardModel* b, Pos a, Pos b2, CascadeResult* out) {//组合交换：交换→第1轮组合清除→下落补充→第2轮起普通级联
+	if (!out) {
+		return;
+	}
+	out->stepCount = 0;
+	out->totalScore = 0;
+	if (!b || !match_is_special_combo(b, a, b2)) {
+		return;
+	}
+
+	board_swap(b, a, b2);
+	//交换后 a、b2 两格上的特殊类型（线+炸弹以交换后炸弹所在格为中心）
+	Special sa = (Special)b->grid[a.r][a.c].special;
+	Special sb = (Special)b->grid[b2.r][b2.c].special;
+
+	//第1轮：组合清除
+	CascadeStep* step = &out->steps[0];
+	step->round = 1;
+	step->combo = round_multiplier(1);
+	step->before = board_snapshot(b);
+	step->clearedCount = 0;
+	step->spawnCount = 0;
+	step->score = 0;
+
+	ClearCtx ctx;
+	memset(&ctx, 0, sizeof(ctx));
+	ctx.before = &step->before;
+
+	//参与组合的两格直接标记，不入队，所以不会按各自类型二次扩散
+	ctx.mark[a.r][a.c] = 1;
+	ctx.mark[b2.r][b2.c] = 1;
+	match_mark_combo(&ctx, sa, sb, a, b2);
+
+	//波及的其他特殊宝石按原规则扩散；同时波及彩虹与行/列/炸弹时沿用彩虹联动
+	if (match_round_has_linkage(&ctx)) {
+		while (ctx.head < ctx.tail) {
+			Pos p = ctx.queue[ctx.head++];
+			Special sp = (Special)ctx.before->cells[p.r][p.c].special;
+			if (sp == SPECIAL_RAINBOW) {
+				match_mark_5x5(&ctx, p);
+			}
+			else if (sp == SPECIAL_LINE_H || sp == SPECIAL_LINE_V || sp == SPECIAL_BOMB) {
+				match_convert_special(&ctx, b, p);
+			}
+		}
+	}
+	else {
+		while (ctx.head < ctx.tail) {
+			Pos p = ctx.queue[ctx.head++];
+			Special sp = (Special)ctx.before->cells[p.r][p.c].special;
+			match_spread(&ctx, p, sp);
+		}
+	}
+
+	//按(r,c)升序收集第1轮清除格并清空
+	for (int r = 0; r < BOARD_ROWS; r++) {
+		for (int c = 0; c < BOARD_COLS; c++) {
+			if (!ctx.mark[r][c]) {
+				continue;
+			}
+			Pos p;
+			p.r = r;
+			p.c = c;
+			step->cleared[step->clearedCount] = p;
+			step->clearedCount++;
+			board_erase(b, p);
+		}
+	}
+
+	step->score = round_score(step->clearedCount, 1, step->spawnCount);
+	board_apply_gravity_and_refill(b);
+	step->after = board_snapshot(b);
+	out->stepCount = 1;
+	out->totalScore = step->score;
+
+	//后续普通级联从第2轮继续
+	for (int round = 2; round <= MAX_ROUNDS && out->stepCount < MAX_ROUNDS; round++) {
+		if (!match_resolve_round(b, out, round)) {
+			break;
+		}
+	}
+}
+
 int match_find_hint(const BoardModel* b, Pos* outA, Pos* outB) {//逐格试右边、下边的交换，交换后能成连就返回
 	if (!b || !outA || !outB) {
 		return 0;
@@ -531,6 +675,11 @@ int match_find_hint(const BoardModel* b, Pos* outA, Pos* outB) {//逐格试右�
 					continue;
 				}
 				if (match_is_rainbow_pair(b, a, other)) {//双彩虹交换也是合法操作
+					*outA = a;
+					*outB = other;
+					return 1;
+				}
+				if (match_is_special_combo(b, a, other)) {//拓展功能05：组合交换也是合法操作
 					*outA = a;
 					*outB = other;
 					return 1;
