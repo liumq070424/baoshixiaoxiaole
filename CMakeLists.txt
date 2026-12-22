@@ -58,7 +58,7 @@ if(GEM_BUILD_GAME)
     if(GEM_VIEW_SOURCES)
         add_executable(gem_game ${GEM_VIEW_SOURCES})
         target_include_directories(gem_game PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/view")
-        target_link_libraries(gem_game PRIVATE gem_core)
+        target_link_libraries(gem_game PRIVATE gem_core gdiplus)
 
         find_path(EASYX_INCLUDE_DIR graphics.h
             PATHS

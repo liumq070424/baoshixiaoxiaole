@@ -18,10 +18,14 @@
 #include <windowsx.h>
 
 #include "GameView.h"
+#include "GfxUtils.h"
+#include "GemRender.h"
+#include "EffectMgr.h"
 #include "gem/BoardModel.h"
 #include "gem/GameController.h"
 #include "gem/Types.h"
 
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -130,8 +134,8 @@ static const RECT kBtnPageNext   = { 738, 328, 782, 388 };
 
 typedef enum {
     SHAPE_CIRCLE = 0,   /* 红圆 */
-    SHAPE_SQUARE,       /* 绿方 */
-    SHAPE_TRIANGLE,     /* 黄三角 */
+    SHAPE_SQUARE,       /* 黄方 */
+    SHAPE_TRIANGLE,     /* 绿三角 */
     SHAPE_DIAMOND,      /* 紫菱形 */
     SHAPE_HEXAGON       /* 蓝六边形 */
 } GemShape;
@@ -146,7 +150,7 @@ typedef enum {
 
 /* 颜色 -> 形状（按 GemColor 下标对应，不写 if/else 长链） */
 static const GemShape kColorShape[5] = {
-    SHAPE_CIRCLE, SHAPE_SQUARE, SHAPE_TRIANGLE, SHAPE_DIAMOND, SHAPE_HEXAGON
+    SHAPE_CIRCLE, SHAPE_TRIANGLE, SHAPE_SQUARE, SHAPE_DIAMOND, SHAPE_HEXAGON
 };
 
 /* 特殊类型 -> 标记（按 Special 下标对应） */
@@ -289,6 +293,15 @@ struct GameView {
     double flyStartX;               /* 本轮得分飘字起点（棋盘坐标） */
     double flyStartY;
     ULONGLONG scoreFlashUntil;      /* 总分/收集进度金色闪烁截止时间 */
+
+    /* 特效与结算动画 */
+    EffectMgr* fx;                  /* 轻量粒子/光束/冲击环管理器 */
+    int overlayShown;               /* 结算遮罩是否已触发入场特效 */
+    ULONGLONG overlayStart;         /* 结算遮罩出现时刻（星星依次弹入） */
+    int overlayStars;               /* 当前结算星级（0~3） */
+    int clickFlash;                 /* 最近一次点击用于按钮按下态 */
+    ULONGLONG clickFlashUntil;
+    ULONGLONG popupStart;           /* 关卡详情弹窗打开时刻（星级节点依次亮起） */
 };
 
 /* ---------------- 小工具 ---------------- */
@@ -437,38 +450,7 @@ Pos view_pixel_to_cell(int x, int y, int boardX, int boardY, int cellSize)
 static void draw_text(HDC dc, HFONT font, COLORREF color, const wchar_t* text,
                       int x, int y, int w, int h, UINT flags)
 {
-    RECT rc;
-    HGDIOBJ oldFont = NULL;
-    rc.left = x;
-    rc.top = y;
-    rc.right = x + w;
-    rc.bottom = y + h;
-    if (font) oldFont = SelectObject(dc, font);
-    SetBkMode(dc, TRANSPARENT);
-    SetTextColor(dc, color);
-    DrawTextW(dc, text, -1, &rc, flags);
-    if (oldFont) SelectObject(dc, oldFont);
-}
-
-static void fill_round_rect(HDC dc, int x1, int y1, int x2, int y2, int radius,
-                            COLORREF fill, COLORREF border, int borderWidth)
-{
-    HBRUSH br = CreateSolidBrush(fill);
-    HPEN pen = CreatePen(PS_SOLID, borderWidth, border);
-    HGDIOBJ oldB = SelectObject(dc, br);
-    HGDIOBJ oldP = SelectObject(dc, pen);
-    RoundRect(dc, x1, y1, x2, y2, radius, radius);
-    SelectObject(dc, oldB);
-    SelectObject(dc, oldP);
-    DeleteObject(br);
-    DeleteObject(pen);
-}
-
-static void fill_solid_rect(HDC dc, const RECT* rc, COLORREF color)
-{
-    HBRUSH br = CreateSolidBrush(color);
-    FillRect(dc, rc, br);
-    DeleteObject(br);
+    gfx_text_hfont(dc, font, color, text, x, y, w, h, flags);
 }
 
 static void draw_cell_frame(HDC dc, int r, int c, COLORREF color, int width, int inset)
@@ -477,275 +459,27 @@ static void draw_cell_frame(HDC dc, int r, int c, COLORREF color, int width, int
     int y1 = BOARD_Y + r * CELL_SIZE + inset;
     int x2 = BOARD_X + (c + 1) * CELL_SIZE - inset;
     int y2 = BOARD_Y + (r + 1) * CELL_SIZE - inset;
-    HPEN pen = CreatePen(PS_SOLID, width, color);
-    HGDIOBJ oldP = SelectObject(dc, pen);
-    HGDIOBJ oldB = SelectObject(dc, GetStockObject(NULL_BRUSH));
-    RoundRect(dc, x1, y1, x2, y2, 8, 8);
-    SelectObject(dc, oldP);
-    SelectObject(dc, oldB);
-    DeleteObject(pen);
+    gfx_cell_frame(dc, x1, y1, x2, y2, color, width, 1.0f);
 }
 
-/* ---------------- 宝石与特殊标记绘制 ---------------- */
-
-static void draw_shape_polygon(HDC dc, GemShape shape, double cx, double cy, double r)
-{
-    POINT pts[6];
-    int i;
-    switch (shape) {
-    case SHAPE_CIRCLE:
-        Ellipse(dc, (int)(cx - r + 0.5), (int)(cy - r + 0.5),
-                (int)(cx + r + 0.5), (int)(cy + r + 0.5));
-        break;
-    case SHAPE_SQUARE: {
-        double s = r * 0.88;
-        Rectangle(dc, (int)(cx - s + 0.5), (int)(cy - s + 0.5),
-                  (int)(cx + s + 0.5), (int)(cy + s + 0.5));
-        break;
-    }
-    case SHAPE_TRIANGLE:
-        pts[0].x = (LONG)(cx + 0.5);
-        pts[0].y = (LONG)(cy - r * 1.05 + 0.5);
-        pts[1].x = (LONG)(cx - r * 1.02 + 0.5);
-        pts[1].y = (LONG)(cy + r * 0.86 + 0.5);
-        pts[2].x = (LONG)(cx + r * 1.02 + 0.5);
-        pts[2].y = (LONG)(cy + r * 0.86 + 0.5);
-        Polygon(dc, pts, 3);
-        break;
-    case SHAPE_DIAMOND:
-        pts[0].x = (LONG)(cx + 0.5);
-        pts[0].y = (LONG)(cy - r * 1.12 + 0.5);
-        pts[1].x = (LONG)(cx + r * 1.08 + 0.5);
-        pts[1].y = (LONG)(cy + 0.5);
-        pts[2].x = (LONG)(cx + 0.5);
-        pts[2].y = (LONG)(cy + r * 1.12 + 0.5);
-        pts[3].x = (LONG)(cx - r * 1.08 + 0.5);
-        pts[3].y = (LONG)(cy + 0.5);
-        Polygon(dc, pts, 4);
-        break;
-    case SHAPE_HEXAGON:
-        for (i = 0; i < 6; i++) {
-            pts[i].x = (LONG)(cx + kHexPts[i][0] * r * 1.06 + 0.5);
-            pts[i].y = (LONG)(cy + kHexPts[i][1] * r * 1.06 + 0.5);
-        }
-        Polygon(dc, pts, 6);
-        break;
-    default:
-        break;
-    }
-}
-
-static void draw_arrow_marker(HDC dc, double cx, double cy, double r,
-                              int horizontal, COLORREF white, COLORREF dark)
-{
-    double len = r * 0.95;
-    double wing = r * 0.42;
-    double shaft = len * 0.62;
-    HPEN thickDark = CreatePen(PS_SOLID, 6, dark);
-    HPEN thinWhite = CreatePen(PS_SOLID, 3, white);
-    HPEN outline = CreatePen(PS_SOLID, 2, dark);
-    HBRUSH whiteBr = CreateSolidBrush(white);
-    HGDIOBJ oldP = SelectObject(dc, thickDark);
-    HGDIOBJ oldB = SelectObject(dc, whiteBr);
-    POINT pts[3];
-
-    if (horizontal) {
-        SelectObject(dc, thickDark);
-        MoveToEx(dc, (int)(cx - shaft), (int)cy, NULL);
-        LineTo(dc, (int)(cx + shaft) + 1, (int)cy);
-        SelectObject(dc, thinWhite);
-        MoveToEx(dc, (int)(cx - shaft), (int)cy, NULL);
-        LineTo(dc, (int)(cx + shaft) + 1, (int)cy);
-
-        SelectObject(dc, outline);
-        pts[0].x = (LONG)(cx - len); pts[0].y = (LONG)cy;
-        pts[1].x = (LONG)(cx - len + wing); pts[1].y = (LONG)(cy - wing * 0.72);
-        pts[2].x = (LONG)(cx - len + wing); pts[2].y = (LONG)(cy + wing * 0.72);
-        Polygon(dc, pts, 3);
-
-        pts[0].x = (LONG)(cx + len); pts[0].y = (LONG)cy;
-        pts[1].x = (LONG)(cx + len - wing); pts[1].y = (LONG)(cy - wing * 0.72);
-        pts[2].x = (LONG)(cx + len - wing); pts[2].y = (LONG)(cy + wing * 0.72);
-        Polygon(dc, pts, 3);
-    } else {
-        SelectObject(dc, thickDark);
-        MoveToEx(dc, (int)cx, (int)(cy - shaft), NULL);
-        LineTo(dc, (int)cx, (int)(cy + shaft) + 1);
-        SelectObject(dc, thinWhite);
-        MoveToEx(dc, (int)cx, (int)(cy - shaft), NULL);
-        LineTo(dc, (int)cx, (int)(cy + shaft) + 1);
-
-        SelectObject(dc, outline);
-        pts[0].x = (LONG)cx; pts[0].y = (LONG)(cy - len);
-        pts[1].x = (LONG)(cx - wing * 0.72); pts[1].y = (LONG)(cy - len + wing);
-        pts[2].x = (LONG)(cx + wing * 0.72); pts[2].y = (LONG)(cy - len + wing);
-        Polygon(dc, pts, 3);
-
-        pts[0].x = (LONG)cx; pts[0].y = (LONG)(cy + len);
-        pts[1].x = (LONG)(cx - wing * 0.72); pts[1].y = (LONG)(cy + len - wing);
-        pts[2].x = (LONG)(cx + wing * 0.72); pts[2].y = (LONG)(cy + len - wing);
-        Polygon(dc, pts, 3);
-    }
-
-    SelectObject(dc, oldP);
-    SelectObject(dc, oldB);
-    DeleteObject(thickDark);
-    DeleteObject(thinWhite);
-    DeleteObject(outline);
-    DeleteObject(whiteBr);
-}
-
-static void draw_star_marker(HDC dc, double cx, double cy, double r,
-                             COLORREF gold, COLORREF dark)
-{
-    POINT pts[10];
-    int i;
-    HPEN pen = CreatePen(PS_SOLID, 2, dark);
-    HBRUSH br = CreateSolidBrush(gold);
-    HGDIOBJ oldP = SelectObject(dc, pen);
-    HGDIOBJ oldB = SelectObject(dc, br);
-    for (i = 0; i < 10; i++) {
-        double rr = (i % 2 == 0) ? r * 0.95 : r * 0.42;
-        pts[i].x = (LONG)(cx + kStarPts[i][0] * rr + 0.5);
-        pts[i].y = (LONG)(cy + kStarPts[i][1] * rr + 0.5);
-    }
-    Polygon(dc, pts, 10);
-    SelectObject(dc, oldP);
-    SelectObject(dc, oldB);
-    DeleteObject(pen);
-    DeleteObject(br);
-}
-
-static void draw_rainbow_marker(HDC dc, double cx, double cy, double r,
-                                double alpha, COLORREF bg)
-{
-    int i;
-    int x1 = (int)(cx - r * 0.98);
-    int y1 = (int)(cy - r * 0.98);
-    int x2 = (int)(cx + r * 0.98);
-    int y2 = (int)(cy + r * 0.98);
-    for (i = 0; i < 6; i++) {
-        COLORREF col = blend_color(kRainbow[i], bg, alpha);
-        HPEN pen = CreatePen(PS_SOLID, 4, col);
-        HGDIOBJ oldP;
-        double rr;
-        int sx, sy, ex, ey;
-        oldP = SelectObject(dc, pen);
-        rr = r * 0.98;
-        sx = (int)(cx + kRingPts[i][0] * rr);
-        sy = (int)(cy - kRingPts[i][1] * rr);
-        ex = (int)(cx + kRingPts[i + 1][0] * rr);
-        ey = (int)(cy - kRingPts[i + 1][1] * rr);
-        Arc(dc, x1, y1, x2, y2, sx, sy, ex, ey);
-        SelectObject(dc, oldP);
-        DeleteObject(pen);
-    }
-}
-
-static void draw_marker(HDC dc, double cx, double cy, double r, Special sp,
-                        double alpha, COLORREF bg)
-{
-    SpecialMark mark;
-    COLORREF white, dark, gold;
-    if ((int)sp < 0 || (int)sp > SPECIAL_RAINBOW) return;
-    mark = kSpecialMark[(int)sp];
-    if (mark == MARK_NONE) return;
-    white = blend_color(RGB(255, 255, 255), bg, alpha);
-    dark = blend_color(RGB(22, 24, 34), bg, alpha);
-    gold = blend_color(RGB(255, 238, 140), bg, alpha);
-    switch (mark) {
-    case MARK_ARROW_H:
-        draw_arrow_marker(dc, cx, cy, r, 1, white, dark);
-        break;
-    case MARK_ARROW_V:
-        draw_arrow_marker(dc, cx, cy, r, 0, white, dark);
-        break;
-    case MARK_STAR:
-        draw_star_marker(dc, cx, cy, r, gold, dark);
-        break;
-    case MARK_RAINBOW_RING:
-        draw_rainbow_marker(dc, cx, cy, r, alpha, bg);
-        break;
-    default:
-        break;
-    }
-}
+/* ---------------- 宝石绘制（预渲染贴图 + 特殊标记叠加层） ---------------- */
 
 static void draw_gem_ex(GameView* v, HDC dc, double cx, double cy, double scale,
                         Gem g, double alpha, COLORREF bg)
 {
-    int ci = (int)g.color;
-    double eff = alpha * v->gemAlpha;
-    double r;
-    GemShape shape;
-    HPEN pen;
-    HBRUSH brush;
-    HBRUSH lightBrush;
-    HGDIOBJ oldP, oldB;
-    int temp = 0;
-
-    if (ci < 0 || ci >= 5) return;      /* GEM_EMPTY 或非法值不画 */
+    double eff = alpha * (v ? v->gemAlpha : 1.0);
+    (void)bg;
     if (eff <= 0.02) return;
-
-    r = CELL_SIZE * 0.36 * scale;
-    shape = kColorShape[ci];
-
-    if (eff >= 0.999) {
-        pen = v->gemPen[ci];
-        brush = v->gemBrush[ci];
-        lightBrush = v->gemLightBrush[ci];
-    } else {
-        pen = CreatePen(PS_SOLID, 2, blend_color(kGemEdge[ci], bg, eff));
-        brush = CreateSolidBrush(blend_color(kGemFill[ci], bg, eff));
-        lightBrush = CreateSolidBrush(blend_color(kGemLight[ci], bg, eff));
-        temp = 1;
-    }
-
-    oldP = SelectObject(dc, pen);
-    oldB = SelectObject(dc, brush);
-    draw_shape_polygon(dc, shape, cx, cy, r);
-
-    /* 高光小圆点 */
-    SelectObject(dc, GetStockObject(NULL_PEN));
-    SelectObject(dc, lightBrush);
-    Ellipse(dc, (int)(cx - r * 0.48), (int)(cy - r * 0.52),
-            (int)(cx - r * 0.16), (int)(cy - r * 0.22));
-
-    SelectObject(dc, oldB);
-    SelectObject(dc, oldP);
-    if (temp) {
-        DeleteObject(pen);
-        DeleteObject(brush);
-        DeleteObject(lightBrush);
-    }
-
-    if (g.special != SPECIAL_NONE) {
-        draw_marker(dc, cx, cy, r, (Special)g.special, eff, bg);
-    }
+    gem_draw(dc, (float)cx, (float)cy, (float)CELL_SIZE, (float)scale,
+             (int)g.color, (int)g.special, (float)eff, (double)GetTickCount64());
 }
 
 /* ---------------- 棋盘背景与内容渲染 ---------------- */
 
 static void draw_board_background(GameView* v, HDC dc)
 {
-    int r, c;
-    RECT outer;
-    outer.left = BOARD_X - 6;
-    outer.top = BOARD_Y - 6;
-    outer.right = BOARD_X + BOARD_PIX + 6;
-    outer.bottom = BOARD_Y + BOARD_PIX + 6;
-    fill_round_rect(dc, outer.left, outer.top, outer.right, outer.bottom, 14,
-                    dimmed(v, RGB(16, 20, 34)), dimmed(v, RGB(70, 84, 124)), 2);
-    for (r = 0; r < BOARD_ROWS; r++) {
-        for (c = 0; c < BOARD_COLS; c++) {
-            RECT cell;
-            cell.left = BOARD_X + c * CELL_SIZE + 1;
-            cell.top = BOARD_Y + r * CELL_SIZE + 1;
-            cell.right = BOARD_X + (c + 1) * CELL_SIZE - 1;
-            cell.bottom = BOARD_Y + (r + 1) * CELL_SIZE - 1;
-            fill_solid_rect(dc, &cell, dimmed(v, cell_bg_color(r, c)));
-        }
-    }
+    (void)v;
+    gfx_board_slot(dc, BOARD_X, BOARD_Y, CELL_SIZE, BOARD_COLS, BOARD_ROWS, 1.0f);
 }
 
 static void render_swap_positions(GameView* v, HDC dc, const BoardState* b,
@@ -891,35 +625,53 @@ static void render_idle_board(GameView* v, HDC dc, const HudState* hud)
     const BoardModel* b = controller_board(v->ctrl);
     int r, c;
     ULONGLONG now = GetTickCount64();
+    int selR = hud->selected.r, selC = hud->selected.c;
+    int hasSel = (selR >= 0 && selR < BOARD_ROWS && selC >= 0 && selC < BOARD_COLS);
+    double pulse = 0.5 + 0.5 * sin((double)now * 0.0055);
 
     if (!b) return;
 
+    /* 选中态：金色呼吸光晕（先于宝石绘制，形成背光） */
+    if (hasSel) {
+        int sx1 = BOARD_X + selC * CELL_SIZE + 2;
+        int sy1 = BOARD_Y + selR * CELL_SIZE + 2;
+        gfx_selected_glow(dc, sx1, sy1, sx1 + CELL_SIZE - 4, sy1 + CELL_SIZE - 4,
+                          (float)pulse, 1.0f);
+    }
+
     for (r = 0; r < BOARD_ROWS; r++) {
         for (c = 0; c < BOARD_COLS; c++) {
+            float sc = 1.0f;
+            if (hasSel && r == selR && c == selC) {
+                sc = 1.06f + 0.018f * (float)pulse;   /* 选中放大 1.06 + 呼吸 */
+            }
             draw_gem_ex(v, dc,
                         BOARD_X + (c + 0.5) * CELL_SIZE,
                         BOARD_Y + (r + 0.5) * CELL_SIZE,
-                        1.0, b->grid[r][c], 1.0,
-                        dimmed(v, cell_bg_color(r, c)));
+                        sc, b->grid[r][c], 1.0,
+                        cell_bg_color(r, c));
         }
     }
 
-    /* 选中高亮 */
-    if (hud->selected.r >= 0 && hud->selected.r < BOARD_ROWS &&
-        hud->selected.c >= 0 && hud->selected.c < BOARD_COLS) {
-        draw_cell_frame(dc, hud->selected.r, hud->selected.c,
-                        dimmed(v, RGB(255, 222, 90)), 4, 3);
-    }
-
-    /* 提示高亮（两格闪烁） */
+    /* 提示高亮（两格脉冲） */
     if (v->hintValid) {
         if (now >= v->hintUntil) {
             v->hintValid = 0;
         } else {
-            COLORREF col = (((now / 280) % 2) == 0)
-                         ? RGB(120, 245, 255) : RGB(60, 170, 200);
-            if (v->hintA.r >= 0) draw_cell_frame(dc, v->hintA.r, v->hintA.c, dimmed(v, col), 4, 3);
-            if (v->hintB.r >= 0) draw_cell_frame(dc, v->hintB.r, v->hintB.c, dimmed(v, col), 4, 3);
+            double hp = 0.5 + 0.5 * sin((double)now / 140.0);
+            float ha = (((now / 280) % 2) == 0) ? 1.0f : 0.62f;
+            if (v->hintA.r >= 0) {
+                int x1 = BOARD_X + v->hintA.c * CELL_SIZE + 3;
+                int y1 = BOARD_Y + v->hintA.r * CELL_SIZE + 3;
+                gfx_hint_frame(dc, x1, y1, x1 + CELL_SIZE - 6, y1 + CELL_SIZE - 6,
+                               (float)hp, ha);
+            }
+            if (v->hintB.r >= 0) {
+                int x1 = BOARD_X + v->hintB.c * CELL_SIZE + 3;
+                int y1 = BOARD_Y + v->hintB.r * CELL_SIZE + 3;
+                gfx_hint_frame(dc, x1, y1, x1 + CELL_SIZE - 6, y1 + CELL_SIZE - 6,
+                               (float)hp, ha);
+            }
         }
     }
 }
@@ -1064,24 +816,15 @@ static int select_hit_test(GameView* v, int x, int y)
 static void draw_button(GameView* v, HDC dc, const RECT* rc, const wchar_t* label,
                         int enabled, int hover, int overlayStyle, COLORREF accent)
 {
-    COLORREF fill, border, txt;
-    if (!enabled) {
-        fill = dimmed(v, RGB(42, 46, 62));
-        border = dimmed(v, RGB(60, 66, 86));
-        txt = dimmed(v, RGB(108, 116, 138));
-    } else if (overlayStyle) {
-        fill = hover ? blend_color(RGB(255, 255, 255), accent, 0.22) : accent;
-        border = blend_color(RGB(255, 255, 255), accent, 0.45);
-        txt = RGB(255, 255, 255);
-    } else {
-        fill = hover ? dimmed(v, RGB(78, 104, 164)) : dimmed(v, RGB(58, 76, 120));
-        border = dimmed(v, RGB(108, 138, 200));
-        txt = dimmed(v, RGB(240, 245, 255));
-    }
-    fill_round_rect(dc, rc->left, rc->top, rc->right, rc->bottom, 12, fill, border, 2);
-    draw_text(dc, v->fontButton, txt, label,
-              rc->left, rc->top, rc->right - rc->left, rc->bottom - rc->top,
-              DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    int pressed;
+    GfxButtonStyle style;
+    ULONGLONG now = GetTickCount64();
+    (void)accent;
+    pressed = enabled && hover && v && v->clickFlash && now < v->clickFlashUntil;
+    if (!enabled) style = GFX_BTN_NORMAL;
+    else if (overlayStyle) style = GFX_BTN_GREEN;
+    else style = GFX_BTN_NORMAL;
+    gfx_button(dc, rc, label, enabled, hover, pressed, style);
 }
 
 static void draw_hud(GameView* v, HDC dc, const HudState* hud)
@@ -1089,21 +832,22 @@ static void draw_hud(GameView* v, HDC dc, const HudState* hud)
     wchar_t buf[128];
     int comboShow;
     double ratio;
+    ULONGLONG now = GetTickCount64();
     int barX = 28, barY = 54, barW = 744, barH = 20;
-    int fillW;
+    int lowMoves;
 
-    /* 顶栏底板 */
-    fill_round_rect(dc, 12, 8, WIN_W - 12, 96, 14,
-                    dimmed(v, RGB(34, 40, 62)), dimmed(v, RGB(58, 70, 105)), 2);
+    /* 顶部玻璃条 */
+    gfx_glass_card(dc, 12, 8, WIN_W - 12, 96, 14, GFX_ACCENT_BLUE, 1, 0, 1.0f);
 
     /* 关卡 */
     wcopy(buf, 64, L"第 ");
-    wappend_int(buf, 64, hud->level + 1);	//hud.level 是 0 基下标，显示时从第 1 关算起
+    wappend_int(buf, 64, hud->level + 1);
     wappend(buf, 64, L" 关");
-    draw_text(dc, v->fontTitle, dimmed(v, RGB(255, 236, 170)), buf,
-              28, 14, 130, 32, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    gfx_text_gold(dc, GFX_FONT_TITLE, buf, 26, 12, 128, 34,
+                  DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
     /* 分数 / 收集进度（拓展功能06） */
+    gfx_capsule(dc, 158, 16, 410, 48, RGB(16, 22, 46), RGB(88, 118, 184), 1.0f);
     if (hud->goalCount > 0) {
         wcopy(buf, 128, L"收集 ");
         wappend(buf, 128, goal_color_name(hud->goalColor));
@@ -1120,48 +864,75 @@ static void draw_hud(GameView* v, HDC dc, const HudState* hud)
     {
         /* 得分到达时总分变为金色并闪烁 0.3s */
         COLORREF scoreCol = RGB(232, 238, 250);
-        ULONGLONG now = GetTickCount64();
         if (now < v->scoreFlashUntil) {
             scoreCol = (((now / 75) % 2) == 0) ? RGB(255, 214, 90) : RGB(255, 247, 210);
         }
-        draw_text(dc, v->fontNormal, dimmed(v, scoreCol), buf,
-                  164, 16, 240, 30, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        draw_text(dc, v->fontNormal, scoreCol, buf,
+                  170, 16, 232, 32, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
     }
 
     /* 剩余步数 */
+    lowMoves = (hud->movesLeft <= 3);
+    gfx_capsule(dc, 420, 16, 592, 48, RGB(16, 22, 46),
+                lowMoves ? RGB(214, 92, 92) : RGB(88, 118, 184), 1.0f);
     wcopy(buf, 96, L"剩余步数 ");
     wappend_int(buf, 96, hud->movesLeft);
     draw_text(dc, v->fontNormal,
-              hud->movesLeft <= 3 ? dimmed(v, RGB(255, 130, 120)) : dimmed(v, RGB(232, 238, 250)),
-              buf, 420, 16, 170, 30, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+              lowMoves ? RGB(255, 130, 120) : RGB(232, 238, 250),
+              buf, 432, 16, 150, 32, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
     /* 连击 */
     comboShow = (v->animMode == ANIM_TURN && v->animStage != STAGE_SWAP && v->curCombo > 0)
               ? v->curCombo : 1;
+    gfx_capsule(dc, 602, 16, 776, 48, RGB(16, 22, 46),
+                comboShow > 1 ? RGB(255, 188, 92) : RGB(88, 118, 184), 1.0f);
     wcopy(buf, 64, L"连击 ×");
     wappend_int(buf, 64, comboShow);
     draw_text(dc, v->fontNormal,
-              comboShow > 1 ? dimmed(v, RGB(255, 184, 84)) : dimmed(v, RGB(232, 238, 250)),
-              buf, 604, 16, 166, 30, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+              comboShow > 1 ? RGB(255, 196, 100) : RGB(232, 238, 250),
+              buf, 614, 16, 152, 32, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
-    /* 目标进度条 */
-    fill_round_rect(dc, barX, barY, barX + barW, barY + barH, 8,
-                    dimmed(v, RGB(24, 28, 44)), dimmed(v, RGB(76, 90, 130)), 1);
-    if (hud->goalCount > 0) {
-        ratio = (double)hud->goalCollected / (double)hud->goalCount;
-    } else {
-        ratio = (hud->target > 0) ? (double)hud->score / (double)hud->target : 0.0;
-    }
-    ratio = clamp01(ratio);
-    fillW = (int)((barW - 4) * ratio + 0.5);
-    if (fillW > 0) {
-        COLORREF fillCol = (ratio >= 1.0) ? RGB(78, 202, 122) : RGB(72, 150, 240);
-        RECT bar;
-        bar.left = barX + 2;
-        bar.top = barY + 2;
-        bar.right = barX + 2 + fillW;
-        bar.bottom = barY + barH - 2;
-        fill_solid_rect(dc, &bar, dimmed(v, fillCol));
+    /* 目标进度条：以 3 星边界为满值，并标出 1/2/3 星里程碑 */
+    {
+        const LevelConfig* lv = NULL;
+        double value;
+        double base;
+        double maxv;
+        double marks[3];
+        int markCount = 0;
+        float pulse;
+
+        if (v && v->levels && hud->level >= 0 && hud->level < v->levelCount) {
+            lv = &v->levels[hud->level];
+        }
+        if (hud->goalCount > 0) {
+            value = (double)hud->goalCollected;
+            base = (double)hud->goalCount;
+        } else {
+            value = (double)hud->score;
+            base = (double)hud->target;
+        }
+        if (base <= 0.0) base = 1.0;
+        maxv = base;
+        if (lv) {
+            if (lv->star2 > maxv) maxv = (double)lv->star2;
+            if (lv->star3 > maxv) maxv = (double)lv->star3;
+        }
+        ratio = clamp01(value / maxv);
+
+        marks[markCount++] = base / maxv;
+        if (lv && lv->star2 > base) marks[markCount++] = (double)lv->star2 / maxv;
+        if (lv && lv->star3 > (lv->star2 > base ? lv->star2 : base)) {
+            marks[markCount++] = (double)lv->star3 / maxv;
+        }
+        {
+            float markF[3];
+            int i;
+            for (i = 0; i < markCount; i++) markF[i] = (float)marks[i];
+            pulse = 0.5f + 0.5f * (float)sin((double)now * 0.006);
+            gfx_progress_bar(dc, barX, barY, barW, barH, (float)ratio, pulse,
+                             markF, markCount);
+        }
     }
 }
 
@@ -1172,25 +943,27 @@ static void draw_side_panel(GameView* v, HDC dc, const HudState* hud)
     int comboShow = (v->animMode == ANIM_TURN && v->animStage != STAGE_SWAP && v->curCombo > 0)
                   ? v->curCombo : 1;
     ULONGLONG now = GetTickCount64();
+    float pulse = 0.5f + 0.5f * (float)sin((double)now * 0.008);
 
     draw_button(v, dc, &kBtnUndo, L"撤销", enabled, v->hover == BTN_UNDO, 0, 0);
     draw_button(v, dc, &kBtnHint, L"提示", enabled, v->hover == BTN_HINT, 0, 0);
     draw_button(v, dc, &kBtnRestart, L"重开", enabled, v->hover == BTN_RESTART, 0, 0);
 
-    /* 连击倍率卡片 */
-    fill_round_rect(dc, PANEL_X, 326, PANEL_X + PANEL_W, 456, 14,
-                    dimmed(v, RGB(32, 38, 58)), dimmed(v, RGB(56, 66, 98)), 2);
-    draw_text(dc, v->fontSmall, dimmed(v, RGB(150, 162, 192)), L"连击倍率",
+    /* 连击倍率卡片：连击时金色脉冲发光 */
+    gfx_glass_card(dc, PANEL_X, 326, PANEL_X + PANEL_W, 456, 14,
+                   comboShow > 1 ? GFX_ACCENT_GOLD : GFX_ACCENT_NEUTRAL,
+                   1, comboShow > 1, 1.0f);
+    draw_text(dc, v->fontSmall, RGB(162, 176, 208), L"连击倍率",
               PANEL_X, 336, PANEL_W, 24, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     wcopy(buf, 64, L"×");
     wappend_int(buf, 64, comboShow);
     draw_text(dc, v->fontBig,
-              comboShow > 1 ? dimmed(v, RGB(255, 184, 84)) : dimmed(v, RGB(205, 214, 235)),
+              comboShow > 1 ? RGB(255, 196, 100) : RGB(205, 214, 235),
               buf, PANEL_X, 366, PANEL_W, 76, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
     /* 状态 / 操作说明卡片 */
-    fill_round_rect(dc, PANEL_X, 470, PANEL_X + PANEL_W, 574, 14,
-                    dimmed(v, RGB(32, 38, 58)), dimmed(v, RGB(56, 66, 98)), 2);
+    gfx_glass_card(dc, PANEL_X, 470, PANEL_X + PANEL_W, 574, 14,
+                   GFX_ACCENT_NEUTRAL, 1, 0, 1.0f);
     {
         const wchar_t* spDesc = NULL;
         if (hud->selected.r >= 0 && hud->selected.c >= 0) {
@@ -1201,7 +974,7 @@ static void draw_side_panel(GameView* v, HDC dc, const HudState* hud)
             }
         }
         if (spDesc) {
-            draw_text(dc, v->fontSmall, dimmed(v, RGB(120, 225, 255)), spDesc,
+            draw_text(dc, v->fontSmall, RGB(140, 232, 255), spDesc,
                       PANEL_X + 8, 470, PANEL_W - 16, 104,
                       DT_CENTER | DT_VCENTER | DT_WORDBREAK);
             draw_button(v, dc, &kBtnGameBack, L"返回选关", enabled, v->hover == BTN_BACK, 0, 0);
@@ -1209,32 +982,44 @@ static void draw_side_panel(GameView* v, HDC dc, const HudState* hud)
         }
     }
     if (v->statusText[0] && now < v->statusUntil) {
-        draw_text(dc, v->fontSmall, dimmed(v, RGB(255, 214, 120)), v->statusText,
+        draw_text(dc, v->fontSmall, RGB(255, 220, 130), v->statusText,
                   PANEL_X + 8, 470, PANEL_W - 16, 104,
                   DT_CENTER | DT_VCENTER | DT_WORDBREAK);
     } else if (v->hintValid && now < v->hintUntil) {
-        draw_text(dc, v->fontSmall, dimmed(v, RGB(120, 245, 255)),
+        draw_text(dc, v->fontSmall, RGB(140, 240, 255),
                   L"已高亮一组\n可交换的相邻宝石",
                   PANEL_X + 8, 470, PANEL_W - 16, 104,
                   DT_CENTER | DT_VCENTER | DT_WORDBREAK);
     } else {
-        draw_text(dc, v->fontSmall, dimmed(v, RGB(150, 162, 192)),
+        draw_text(dc, v->fontSmall, RGB(162, 176, 208),
                   L"点击一颗宝石选中\n再点相邻宝石交换",
                   PANEL_X + 8, 470, PANEL_W - 16, 104,
                   DT_CENTER | DT_VCENTER | DT_WORDBREAK);
     }
 
     draw_button(v, dc, &kBtnGameBack, L"返回选关", enabled, v->hover == BTN_BACK, 0, 0);
+    (void)pulse;
+}
+
+static double ease_out_back(double t)
+{
+    double c1 = 1.70158, c3 = c1 + 1.0;
+    double u;
+    if (t <= 0.0) return 0.0;
+    if (t >= 1.0) return 1.0;
+    u = t - 1.0;
+    return 1.0 + c3 * u * u * u + c1 * u * u;
 }
 
 static void draw_overlay(GameView* v, HDC dc, const HudState* hud)
 {
     wchar_t title[32];
     wchar_t sub[128];
-    COLORREF accent;
     int clear = (hud->phase == PHASE_LEVEL_CLEAR);
     int canNext = clear && !is_last_level(v, hud);
-    int stars = controller_stars(v->ctrl);
+    int stars = v->overlayStars;
+    ULONGLONG now = GetTickCount64();
+    double elapsed = (v->overlayStart && now >= v->overlayStart) ? (double)(now - v->overlayStart) : 0.0;
     int i;
 
     if (clear) {
@@ -1252,7 +1037,6 @@ static void draw_overlay(GameView* v, HDC dc, const HudState* hud)
             wappend(sub, 128, L" / 目标 ");
             wappend_int(sub, 128, hud->target);
         }
-        accent = RGB(66, 190, 120);
     } else {
         wcopy(title, 32, L"挑战失败");
         if (hud->goalCount > 0) {
@@ -1260,32 +1044,59 @@ static void draw_overlay(GameView* v, HDC dc, const HudState* hud)
         } else {
             wcopy(sub, 128, L"步数已用完，未达到目标分数");
         }
-        accent = RGB(225, 95, 95);
     }
 
-    /* 阴影与面板 */
-    fill_round_rect(dc, OVERLAY_X + 8, OVERLAY_Y + 8,
-                    OVERLAY_X + OVERLAY_W + 8, OVERLAY_Y + OVERLAY_H + 8, 18,
-                    RGB(8, 10, 18), RGB(8, 10, 18), 1);
-    fill_round_rect(dc, OVERLAY_X, OVERLAY_Y,
-                    OVERLAY_X + OVERLAY_W, OVERLAY_Y + OVERLAY_H, 18,
-                    RGB(36, 42, 66), accent, 3);
+    /* 过关：金色射线从面板后方旋转放射 */
+    if (clear) {
+        gfx_draw_rays(dc, OVERLAY_X + OVERLAY_W * 0.5f, OVERLAY_Y + 140.0f,
+                      255.0f, 0.62f, (float)(now * 0.00035));
+    }
 
-    draw_text(dc, v->fontHuge, clear ? RGB(255, 236, 170) : RGB(255, 170, 160),
-              title, OVERLAY_X, OVERLAY_Y + 14, OVERLAY_W, 56,
-              DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-    draw_text(dc, v->fontNormal, RGB(214, 222, 240),
-              sub, OVERLAY_X + 12, OVERLAY_Y + 72, OVERLAY_W - 24, 36,
+    /* 玻璃面板：过关绿色/金色光晕，失败红色光晕 */
+    gfx_glass_card(dc, OVERLAY_X, OVERLAY_Y,
+                   OVERLAY_X + OVERLAY_W, OVERLAY_Y + OVERLAY_H,
+                   18, clear ? GFX_ACCENT_GREEN : GFX_ACCENT_RED,
+                   1, 1, 1.0f);
+    /* 内侧金色细描边（过关） */
+    if (clear) {
+        gfx_cell_frame(dc, OVERLAY_X + 4, OVERLAY_Y + 4,
+                       OVERLAY_X + OVERLAY_W - 4, OVERLAY_Y + OVERLAY_H - 4,
+                       RGB(255, 220, 120), 1, 0.55f);
+    }
+
+    if (clear) {
+        gfx_text_gold(dc, GFX_FONT_HUGE, title,
+                      OVERLAY_X, OVERLAY_Y + 10, OVERLAY_W, 58,
+                      DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    } else {
+        draw_text(dc, v->fontHuge, RGB(255, 172, 164), title,
+                  OVERLAY_X, OVERLAY_Y + 12, OVERLAY_W, 54,
+                  DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    }
+    draw_text(dc, v->fontNormal, RGB(220, 228, 246), sub,
+              OVERLAY_X + 12, OVERLAY_Y + 72, OVERLAY_W - 24, 34,
               DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
-    /* 拓展功能：结算星级（1~3星） */
+    /* 结算星级：逐颗弹入（间隔 150ms） */
     for (i = 0; i < 3; i++) {
         double cx = OVERLAY_X + OVERLAY_W / 2.0 + (i - 1) * 62.0;
         double cy = OVERLAY_Y + 150.0;
         if (i < stars) {
-            draw_star_marker(dc, cx, cy, 22.0, RGB(255, 214, 90), RGB(120, 84, 18));
+            double local = elapsed - i * 150.0;
+            if (local < 0.0) {
+                gfx_draw_star(dc, (float)cx, (float)cy, 18.0f, 0, 0.0f, 0.55f, 0.0f);
+            } else {
+                double t = local / 260.0;
+                double s = ease_out_back(t > 1.0 ? 1.0 : t);
+                double angle = 0.09 * sin((double)now * 0.0025 + i);
+                double shimmer = ((now / 180 + (ULONGLONG)i * 2) % 6 == 0) ? 0.9 : 0.55;
+                if (t < 1.0) angle += (1.0 - t) * (i % 2 == 0 ? -0.8 : 0.8) * 2.4;
+                gfx_draw_star(dc, (float)cx, (float)cy,
+                              (float)(22.0 * (0.35 + 0.65 * s)), 1,
+                              (float)angle, 1.0f, (float)shimmer);
+            }
         } else {
-            draw_star_marker(dc, cx, cy, 22.0, RGB(58, 64, 86), RGB(28, 32, 48));
+            gfx_draw_star(dc, (float)cx, (float)cy, 22.0f, 0, 0.0f, 1.0f, 0.0f);
         }
     }
 
@@ -1301,22 +1112,29 @@ static void draw_overlay(GameView* v, HDC dc, const HudState* hud)
 
 static void draw_menu(GameView* v, HDC dc)
 {
-    RECT full;
-    full.left = 0;
-    full.top = 0;
-    full.right = WIN_W;
-    full.bottom = WIN_H;
-    fill_solid_rect(dc, &full, dimmed(v, RGB(24, 28, 44)));
+    typedef struct { float x, y, cell; int color; float alpha, rot; } DecoGem;
+    static const DecoGem kDeco[5] = {
+        {  86.0f, 150.0f, 74.0f, 0, 0.34f,  16.0f },
+        { 714.0f, 132.0f, 66.0f, 4, 0.32f, -20.0f },
+        { 104.0f, 528.0f, 58.0f, 3, 0.28f,  24.0f },
+        { 700.0f, 540.0f, 76.0f, 1, 0.30f, -14.0f },
+        { 400.0f,  62.0f, 44.0f, 2, 0.22f,  10.0f }
+    };
+    int i;
+    for (i = 0; i < 5; i++) {
+        gfx_draw_gem_deco(dc, kDeco[i].x, kDeco[i].y, kDeco[i].cell,
+                          kDeco[i].color, kDeco[i].alpha, kDeco[i].rot);
+    }
 
-    /* 中央底板 */
-    fill_round_rect(dc, 110, 100, 690, 560, 24,
-                    dimmed(v, RGB(32, 38, 58)), dimmed(v, RGB(70, 84, 124)), 2);
+    /* 中央玻璃底板 + 环境光 */
+    gfx_glass_card(dc, 110, 100, 690, 560, 24, GFX_ACCENT_BLUE, 1, 1, 1.0f);
 
-    draw_text(dc, v->fontHuge, dimmed(v, RGB(255, 236, 170)), L"宝石消消乐",
-              0, 150, WIN_W, 84, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-    draw_text(dc, v->fontNormal, dimmed(v, RGB(170, 182, 210)),
+    /* 标题：金色渐变 + 深色投影 */
+    gfx_text_gold(dc, GFX_FONT_HUGE, L"宝石消消乐",
+                  0, 142, WIN_W, 92, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    draw_text(dc, v->fontNormal, RGB(182, 198, 230),
               L"8×8 三消 · 连锁得分 · 特殊宝石",
-              0, 236, WIN_W, 34, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+              0, 234, WIN_W, 34, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
     draw_button(v, dc, &kBtnMenuStart, L"开始游戏", 1,
                 v->hover == BTN_MENU_START, 0, 0);
@@ -1332,48 +1150,41 @@ static void draw_rules(GameView* v, HDC dc)
     typedef struct {
         int color;
         Special sp;
+        GfxAccent accent;
         const wchar_t* name;
         const wchar_t* gen;
         const wchar_t* eff;
     } GalleryItem;
     static const GalleryItem kGallery[4] = {
-        { GEM_RED,    SPECIAL_LINE_H,  L"行宝石",   L"生成：横向 4 连消除",          L"效果：清除所在整行" },
-        { GEM_BLUE,   SPECIAL_LINE_V,  L"列宝石",   L"生成：纵向 4 连消除",          L"效果：清除所在整列" },
-        { GEM_YELLOW, SPECIAL_BOMB,    L"炸弹宝石", L"生成：L / T 形交叉消除",       L"效果：清除周围 3×3" },
-        { GEM_PURPLE, SPECIAL_RAINBOW, L"彩虹宝石", L"生成：5 颗及以上同色连线",     L"效果：清除同色连通宝石" }
+        { GEM_RED,    SPECIAL_LINE_H,  GFX_ACCENT_RED,    L"行宝石",   L"生成：横向 4 连消除",      L"效果：清除所在整行" },
+        { GEM_BLUE,   SPECIAL_LINE_V,  GFX_ACCENT_BLUE,   L"列宝石",   L"生成：纵向 4 连消除",      L"效果：清除所在整列" },
+        { GEM_YELLOW, SPECIAL_BOMB,    GFX_ACCENT_GOLD,   L"炸弹宝石", L"生成：L / T 形交叉消除",   L"效果：清除周围 3×3" },
+        { GEM_PURPLE, SPECIAL_RAINBOW, GFX_ACCENT_PURPLE, L"彩虹宝石", L"生成：5 颗及以上同色连线", L"效果：清除同色连通宝石" }
     };
-    RECT full;
     int i;
-    const COLORREF cardFill = RGB(32, 38, 58);
-    const COLORREF cardBorder = RGB(76, 90, 130);
+    ULONGLONG now = GetTickCount64();
 
-    full.left = 0;
-    full.top = 0;
-    full.right = WIN_W;
-    full.bottom = WIN_H;
-    fill_solid_rect(dc, &full, dimmed(v, RGB(24, 28, 44)));
+    gfx_text_gold(dc, GFX_FONT_BIG, L"游戏规则",
+                  0, 20, WIN_W, 60, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
-    draw_text(dc, v->fontBig, dimmed(v, RGB(255, 236, 170)), L"游戏规则",
-              0, 22, WIN_W, 56, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-
-    /* 基础规则卡片 */
-    fill_round_rect(dc, 60, 92, 740, 222, 16, cardFill, cardBorder, 2);
-    draw_text(dc, v->fontSmall, dimmed(v, RGB(214, 222, 240)),
+    /* 基础规则卡片（分层玻璃） */
+    gfx_glass_card(dc, 60, 92, 740, 222, 16, GFX_ACCENT_NEUTRAL, 1, 0, 1.0f);
+    draw_text(dc, v->fontSmall, RGB(222, 230, 248),
               L"基础玩法：点击一颗宝石，再点相邻宝石交换；形成 3 颗及以上同色连线即可消除。",
               76, 100, 648, 28, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    draw_text(dc, v->fontSmall, dimmed(v, RGB(214, 222, 240)),
+    draw_text(dc, v->fontSmall, RGB(222, 230, 248),
               L"连锁得分：连续消除会提升连击倍率，一次消除的宝石越多、得分越高。",
               76, 128, 648, 28, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    draw_text(dc, v->fontSmall, dimmed(v, RGB(214, 222, 240)),
+    draw_text(dc, v->fontSmall, RGB(222, 230, 248),
               L"过关条件：在限定步数内达到目标分数，或收集足够的指定颜色宝石。",
               76, 156, 648, 28, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    draw_text(dc, v->fontSmall, dimmed(v, RGB(214, 222, 240)),
+    draw_text(dc, v->fontSmall, RGB(222, 230, 248),
               L"组合与联动：相邻的行 / 列 / 炸弹宝石可交换触发组合；双彩虹交换清除全屏。",
               76, 184, 648, 28, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
     /* 特殊宝石图鉴 */
-    draw_text(dc, v->fontButton, dimmed(v, RGB(255, 236, 170)), L"特殊宝石图鉴",
-              0, 228, WIN_W, 30, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    gfx_text_gold(dc, GFX_FONT_BUTTON, L"特殊宝石图鉴",
+                  0, 226, WIN_W, 34, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
     for (i = 0; i < 4; i++) {
         int col = i % 2;
@@ -1386,27 +1197,39 @@ static void draw_rules(GameView* v, HDC dc)
         g.color = (uint8_t)kGallery[i].color;
         g.special = (uint8_t)kGallery[i].sp;
 
-        fill_round_rect(dc, x1, y1, x2, y2, 14, cardFill, cardBorder, 2);
-        draw_gem_ex(v, dc, x1 + 58, y1 + 63, 1.05, g, 1.0, cardFill);
-        draw_text(dc, v->fontButton, dimmed(v, RGB(255, 242, 190)), kGallery[i].name,
-                  x1 + 116, y1 + 12, 200, 30, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        draw_text(dc, v->fontSmall, dimmed(v, RGB(214, 222, 240)), kGallery[i].gen,
-                  x1 + 116, y1 + 46, 204, 28, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        draw_text(dc, v->fontSmall, dimmed(v, RGB(170, 182, 210)), kGallery[i].eff,
-                  x1 + 116, y1 + 76, 204, 28, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        /* 统一发光边框玻璃卡片 */
+        gfx_glass_card(dc, x1, y1, x2, y2, 14, kGallery[i].accent, 1, 1, 1.0f);
+        gem_draw(dc, (float)(x1 + 58), (float)(y1 + 63), 66.0f, 1.05f,
+                 (int)g.color, (int)g.special, 1.0f, (double)now);
+        draw_text(dc, v->fontButton, RGB(255, 242, 190), kGallery[i].name,
+                  x1 + 116, y1 + 12, 204, 30, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        draw_text(dc, v->fontSmall, RGB(220, 228, 246), kGallery[i].gen,
+                  x1 + 116, y1 + 46, 208, 28, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        draw_text(dc, v->fontSmall, RGB(170, 184, 214), kGallery[i].eff,
+                  x1 + 116, y1 + 76, 208, 28, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
     }
 
     draw_button(v, dc, &kBtnRulesBack, L"返回主菜单", 1,
                 v->hover == BTN_RULES_BACK, 0, 0);
 }
 
-/* 选关任务弹窗：本轮任务、限制步数，居中对齐，底部「开始游戏」按钮 */
+/* 选关任务弹窗：徽章标题 + 双信息卡 + 三列星级里程碑 + 立体开始按钮 */
 static void draw_level_popup(GameView* v, HDC dc, int idx)
 {
     const LevelConfig* lv;
     wchar_t nameBuf[64];
-    wchar_t buf[128];
-    const COLORREF accent = RGB(110, 170, 255);
+    wchar_t valueBuf[128];
+    wchar_t starBuf[64];
+    int goalMode;
+    int s1, s2, s3;
+    int thr[3];
+    const wchar_t* unit;
+    ULONGLONG now = GetTickCount64();
+    double elapsed = (v->popupStart && now >= v->popupStart) ? (double)(now - v->popupStart) : 99999.0;
+    int cardTop, cardBot, lx1, lx2, rx1, rx2, cardW;
+    int captionY, railY;
+    float colX[3];
+    int i, j;
 
     if (!v || idx < 0 || idx >= v->levelCount) return;
     lv = &v->levels[idx];
@@ -1416,79 +1239,187 @@ static void draw_level_popup(GameView* v, HDC dc, int idx)
     } else {
         wcopy(nameBuf, 64, L"关卡");
     }
+    goalMode = (lv->goalCount > 0);
+    s1 = goalMode ? lv->goalCount : lv->targetScore;
+    s2 = (lv->star2 > 0) ? lv->star2 : s1;
+    s3 = (lv->star3 > 0) ? lv->star3 : s2;
+    thr[0] = s1; thr[1] = s2; thr[2] = s3;
+    unit = goalMode ? L" 颗" : L" 分";
 
-    /* 阴影与面板 */
-    fill_round_rect(dc, POPUP_X + 8, POPUP_Y + 8,
-                    POPUP_X + POPUP_W + 8, POPUP_Y + POPUP_H + 8, 18,
-                    RGB(8, 10, 18), RGB(8, 10, 18), 1);
-    fill_round_rect(dc, POPUP_X, POPUP_Y,
-                    POPUP_X + POPUP_W, POPUP_Y + POPUP_H, 18,
-                    RGB(36, 42, 66), accent, 3);
+    /* 1. 弹窗容器：宽投影 + 蓝色柔光 + 双层细描边 + 内部星点/斜向微光 */
+    gfx_popup_panel(dc, POPUP_X, POPUP_Y, POPUP_X + POPUP_W, POPUP_Y + POPUP_H, 18);
 
-    draw_text(dc, v->fontBig, RGB(255, 236, 170), nameBuf,
-              POPUP_X, POPUP_Y + 10, POPUP_W, 54,
-              DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    /* 四角低对比切面宝石剪影装饰 */
+    gfx_draw_gem_deco(dc, (float)(POPUP_X + 42), (float)(POPUP_Y + 38),
+                      52.0f, 3, 0.20f, -16.0f);
+    gfx_draw_gem_deco(dc, (float)(POPUP_X + POPUP_W - 42), (float)(POPUP_Y + 38),
+                      48.0f, 4, 0.22f, 18.0f);
+    gfx_draw_gem_deco(dc, (float)(POPUP_X + 36), (float)(POPUP_Y + POPUP_H - 36),
+                      44.0f, 1, 0.15f, 14.0f);
+    gfx_draw_gem_deco(dc, (float)(POPUP_X + POPUP_W - 36), (float)(POPUP_Y + POPUP_H - 36),
+                      44.0f, 0, 0.15f, -12.0f);
 
-    draw_text(dc, v->fontSmall, RGB(150, 162, 192), L"本轮任务",
-              POPUP_X, POPUP_Y + 72, POPUP_W, 24,
-              DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-    if (lv->goalCount > 0) {
-        wcopy(buf, 128, L"收集 ");
-        wappend(buf, 128, goal_color_name(lv->goalColor));
-        wappend(buf, 128, L" ");
-        wappend_int(buf, 128, lv->goalCount);
-        wappend(buf, 128, L" 颗");
-    } else {
-        wcopy(buf, 128, L"达到 ");
-        wappend_int(buf, 128, lv->targetScore);
-        wappend(buf, 128, L" 分");
+    /* 2. 标题区：金色径向光晕 + 徽章底 + 两侧小切面宝石 + 金色渐变标题 */
+    gfx_popup_title_glow(dc, (float)(POPUP_X + POPUP_W / 2), (float)(POPUP_Y + 38),
+                         150.0f, 46.0f, 0.9f);
+    gfx_popup_title_badge(dc, POPUP_X + 118, POPUP_Y + 6,
+                          POPUP_X + POPUP_W - 118, POPUP_Y + 64, 20);
+    gfx_draw_gem_deco(dc, (float)(POPUP_X + 140), (float)(POPUP_Y + 35),
+                      26.0f, 3, 0.9f, 0.0f);
+    gfx_draw_gem_deco(dc, (float)(POPUP_X + POPUP_W - 140), (float)(POPUP_Y + 35),
+                      26.0f, 4, 0.9f, 0.0f);
+    gfx_text_gold(dc, GFX_FONT_BIG, nameBuf,
+                  POPUP_X, POPUP_Y + 4, POPUP_W, 60,
+                  DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+    /* 3. 任务与步数：左右并排内嵌信息卡 */
+    cardTop = POPUP_Y + 72;
+    cardBot = POPUP_Y + 148;
+    lx1 = POPUP_X + 22;
+    cardW = 202;
+    lx2 = lx1 + cardW;
+    rx1 = lx2 + 12;
+    rx2 = rx1 + cardW;
+    gfx_popup_card(dc, lx1, cardTop, lx2, cardBot, 13);
+    gfx_popup_card(dc, rx1, cardTop, rx2, cardBot, 13);
+
+    /* 左卡：目标图标 + 本轮任务 + 目标值 */
+    {
+        float icx = (float)(lx1 + 30);
+        float icy = (float)(cardTop + 38);
+        gfx_popup_icon_badge(dc, icx, icy, 17.0f, RGB(255, 214, 120), 1.0f);
+        if (goalMode) {
+            gem_draw(dc, icx, icy, 27.0f, 1.0f, (int)lv->goalColor, 0, 1.0f, (double)now);
+        } else {
+            gfx_draw_star(dc, icx, icy, 8.2f, 1, 0.0f, 1.0f, 0.65f);
+        }
+        draw_text(dc, v->fontSmall, RGB(162, 178, 212), L"本轮任务",
+                  lx1 + 53, cardTop + 8, cardW - 62, 24,
+                  DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        if (goalMode) {
+            wcopy(valueBuf, 128, L"收集 ");
+            wappend(valueBuf, 128, goal_color_name(lv->goalColor));
+            wappend(valueBuf, 128, L" ");
+            wappend_int(valueBuf, 128, lv->goalCount);
+            wappend(valueBuf, 128, L" 颗");
+        } else {
+            wcopy(valueBuf, 128, L"达到 ");
+            wappend_int(valueBuf, 128, lv->targetScore);
+            wappend(valueBuf, 128, L" 分");
+        }
+        draw_text(dc, v->fontNormal, RGB(242, 247, 255), valueBuf,
+                  lx1 + 53, cardTop + 33, cardW - 61, 32,
+                  DT_LEFT | DT_VCENTER | DT_SINGLELINE);
     }
-    draw_text(dc, v->fontNormal, RGB(232, 238, 250), buf,
-              POPUP_X, POPUP_Y + 96, POPUP_W, 34,
+
+    /* 右卡：沙漏图标 + 限制步数 + 步数 */
+    {
+        float icx = (float)(rx1 + 30);
+        float icy = (float)(cardTop + 38);
+        gfx_popup_icon_badge(dc, icx, icy, 17.0f, RGB(124, 222, 255), 1.0f);
+        gfx_popup_hourglass(dc, icx, icy, 19.0f, RGB(168, 236, 255), 1.0f);
+        draw_text(dc, v->fontSmall, RGB(162, 178, 212), L"限制步数",
+                  rx1 + 53, cardTop + 8, cardW - 62, 24,
+                  DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        wcopy(valueBuf, 128, L"");
+        wappend_int(valueBuf, 128, lv->moves);
+        wappend(valueBuf, 128, L" 步");
+        draw_text(dc, v->fontNormal, RGB(242, 247, 255), valueBuf,
+                  rx1 + 53, cardTop + 33, cardW - 61, 32,
+                  DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    }
+
+    /* 4. 星级标准：横向三列里程碑（1/2/3 颗金星 + 连接光轨） */
+    captionY = POPUP_Y + 150;
+    draw_text(dc, v->fontSmall, RGB(255, 228, 156), L"星级标准：",
+              POPUP_X, captionY, POPUP_W, 22,
               DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
-    draw_text(dc, v->fontSmall, RGB(150, 162, 192), L"限制步数",
-              POPUP_X, POPUP_Y + 136, POPUP_W, 24,
-              DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-    wcopy(buf, 128, L"");
-    wappend_int(buf, 128, lv->moves);
-    wappend(buf, 128, L" 步");
-    draw_text(dc, v->fontNormal, RGB(232, 238, 250), buf,
-              POPUP_X, POPUP_Y + 160, POPUP_W, 34,
-              DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    railY = POPUP_Y + 185;
+    colX[0] = (float)(POPUP_X + 86);
+    colX[1] = (float)(POPUP_X + POPUP_W / 2);
+    colX[2] = (float)(POPUP_X + POPUP_W - 86);
 
-    draw_text(dc, v->fontSmall, RGB(150, 162, 192),
-              L"星级按结算得分与目标分评定 1~3 星",
-              POPUP_X, POPUP_Y + 200, POPUP_W, 24,
-              DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    /* 已亮起列的暖光底 */
+    for (i = 0; i < 3; i++) {
+        double appearAt = 140.0 + i * 130.0;
+        if (elapsed >= appearAt) {
+            gfx_popup_milestone_glow(dc, colX[i], (float)railY,
+                                     i == 0 ? 46.0f : 40.0f,
+                                     i == 0 ? 0.95f : 0.62f);
+        }
+    }
+    gfx_popup_rail(dc, colX[0], colX[2], (float)railY, 0.9f);
 
+    for (i = 0; i < 3; i++) {
+        int count = i + 1;
+        double appearAt = 140.0 + i * 130.0;
+        double local = (elapsed - appearAt) / 250.0;
+        double pop = 1.0;
+        float spacing = 15.0f;
+        float totalW = (float)(count - 1) * spacing;
+        if (local > 0.0 && local < 1.0) {
+            pop = 0.62 + 0.38 * ease_out(local);
+        }
+        for (j = 0; j < count; j++) {
+            float sx = colX[i] - totalW * 0.5f + (float)j * spacing;
+            if (elapsed >= appearAt) {
+                gfx_draw_star(dc, sx, (float)railY, (float)(6.8 * pop), 1, 0.0f, 1.0f,
+                              i == 0 ? 0.95f : 0.72f);
+            } else {
+                gfx_draw_star(dc, sx, (float)railY, 6.2f, 0, 0.0f, 0.8f, 0.0f);
+            }
+        }
+        wcopy(starBuf, 64, L"");
+        wappend_int(starBuf, 64, i + 1);
+        wappend(starBuf, 64, L"星 ");
+        wappend_int(starBuf, 64, thr[i]);
+        wappend(starBuf, 64, unit);
+        draw_text(dc, v->fontSmall,
+                  i == 0 ? RGB(255, 232, 164) : RGB(232, 226, 204), starBuf,
+                  (int)(colX[i] - 72.0f), railY + 14, 144, 24,
+                  DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    }
+    /* 列间分隔点，保持原「·」分隔的阅读顺序 */
+    {
+        int mid1 = (int)((colX[0] + colX[1]) * 0.5f);
+        int mid2 = (int)((colX[1] + colX[2]) * 0.5f);
+        draw_text(dc, v->fontSmall, RGB(196, 184, 150), L"·",
+                  mid1 - 10, railY + 14, 20, 24,
+                  DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        draw_text(dc, v->fontSmall, RGB(196, 184, 150), L"·",
+                  mid2 - 10, railY + 14, 20, 24,
+                  DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    }
+
+    /* 5. 开始按钮：绿色水晶底 + 外发光 + 左侧播放图标 + hover 扫光 */
     draw_button(v, dc, &kBtnPopupStart, L"开始游戏", 1,
                 v->hover == BTN_POPUP_START, 1, RGB(66, 190, 120));
+    {
+        int pressed = (v->hover == BTN_POPUP_START && v->clickFlash && now < v->clickFlashUntil);
+        gfx_popup_start_fx(dc, &kBtnPopupStart, L"开始游戏",
+                           v->hover == BTN_POPUP_START, pressed, now);
+    }
 }
 
 static void draw_level_select(GameView* v, HDC dc)
 {
-    RECT full;
     wchar_t buf[64];
     int i;
     int pages = level_page_count(v);
-    full.left = 0;
-    full.top = 0;
-    full.right = WIN_W;
-    full.bottom = WIN_H;
-    fill_solid_rect(dc, &full, dimmed(v, RGB(24, 28, 44)));
+    ULONGLONG now = GetTickCount64();
 
     if (v->levelPage >= pages) v->levelPage = pages - 1;
     if (v->levelPage < 0) v->levelPage = 0;
 
-    draw_text(dc, v->fontBig, dimmed(v, RGB(255, 236, 170)), L"选择关卡",
-              0, 54, WIN_W, 60, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-    draw_text(dc, v->fontSmall, dimmed(v, RGB(150, 162, 192)),
+    gfx_text_gold(dc, GFX_FONT_BIG, L"选择关卡",
+                  0, 50, WIN_W, 62, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    draw_text(dc, v->fontSmall, RGB(162, 176, 208),
               L"点击关卡卡片开始挑战",
               0, 112, WIN_W, 26, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
     if (v->levelCount <= 0) {
-        draw_text(dc, v->fontNormal, dimmed(v, RGB(180, 190, 214)),
+        draw_text(dc, v->fontNormal, RGB(190, 200, 222),
                   L"暂无关卡",
                   0, 300, WIN_W, 40, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     }
@@ -1497,8 +1428,7 @@ static void draw_level_select(GameView* v, HDC dc)
         RECT rc;
         int idx = v->levelPage * SELECT_PER_PAGE + i;
         const LevelConfig* lv;
-        int hov;
-        COLORREF fill, border, nameCol;
+        int hov, dy;
         wchar_t nameBuf[64];
         if (idx >= v->levelCount) break;
         lv = &v->levels[idx];
@@ -1510,13 +1440,30 @@ static void draw_level_select(GameView* v, HDC dc)
         } else {
             wcopy(nameBuf, 64, L"关卡");
         }
-        fill = hov ? dimmed(v, RGB(62, 84, 138)) : dimmed(v, RGB(34, 40, 62));
-        border = hov ? dimmed(v, RGB(255, 226, 140)) : dimmed(v, RGB(84, 100, 146));
-        nameCol = hov ? dimmed(v, RGB(255, 242, 190)) : dimmed(v, RGB(255, 236, 170));
-        fill_round_rect(dc, rc.left, rc.top, rc.right, rc.bottom, 16, fill, border, hov ? 3 : 2);
-        draw_text(dc, v->fontButton, nameCol, nameBuf,
-                  rc.left + 10, rc.top + 7, rc.right - rc.left - 20, 32,
-                  DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        dy = hov ? -2 : 0;
+
+        /* 卡片：玻璃渐变，hover 上浮并带金色发光边框 */
+        gfx_glass_card(dc, rc.left, rc.top + dy, rc.right, rc.bottom + dy, 16,
+                       hov ? GFX_ACCENT_GOLD : GFX_ACCENT_BLUE,
+                       1, hov, 1.0f);
+        /* 卡片底部装饰宝石水印 */
+        gfx_draw_gem_deco(dc, (float)(rc.right - 46), (float)(rc.bottom - 48 + dy),
+                          88.0f, lv->goalCount > 0 ? lv->goalColor : 4,
+                          hov ? 0.24f : 0.15f, hov ? -10.0f : 8.0f);
+
+        gfx_text_gold(dc, GFX_FONT_BUTTON, nameBuf,
+                      rc.left + 10, rc.top + 14 + dy, rc.right - rc.left - 20, 32,
+                      DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+        /* 目标图标 */
+        if (lv->goalCount > 0) {
+            gem_draw(dc, (float)(rc.left + 24), (float)(rc.top + 65 + dy), 24.0f, 1.0f,
+                     lv->goalColor, 0, 1.0f, (double)now);
+        } else {
+            gfx_draw_star(dc, (float)(rc.left + 24), (float)(rc.top + 65 + dy),
+                          8.0f, 1, 0.0f, 1.0f, 0.45f);
+        }
+
         if (lv->goalCount > 0) {
             wcopy(buf, 64, L"收集 ");
             wappend(buf, 64, goal_color_name(lv->goalColor));
@@ -1528,14 +1475,14 @@ static void draw_level_select(GameView* v, HDC dc)
             wappend_int(buf, 64, lv->targetScore);
             wappend(buf, 64, L" 分");
         }
-        draw_text(dc, v->fontSmall, dimmed(v, RGB(214, 222, 240)), buf,
-                  rc.left + 8, rc.top + 42, rc.right - rc.left - 16, 26,
+        draw_text(dc, v->fontSmall, hov ? RGB(232, 240, 255) : RGB(214, 222, 242), buf,
+                  rc.left + 8, rc.top + 52 + dy, rc.right - rc.left - 16, 26,
                   DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         wcopy(buf, 64, L"步数 ");
         wappend_int(buf, 64, lv->moves);
         wappend(buf, 64, L" 步");
-        draw_text(dc, v->fontSmall, dimmed(v, RGB(170, 182, 210)), buf,
-                  rc.left + 8, rc.top + 70, rc.right - rc.left - 16, 26,
+        draw_text(dc, v->fontSmall, hov ? RGB(200, 214, 242) : RGB(176, 190, 218), buf,
+                  rc.left + 8, rc.top + 80 + dy, rc.right - rc.left - 16, 26,
                   DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     }
 
@@ -1549,7 +1496,7 @@ static void draw_level_select(GameView* v, HDC dc)
     wappend(buf, 64, L" / ");
     wappend_int(buf, 64, pages);
     wappend(buf, 64, L" 页");
-    draw_text(dc, v->fontSmall, dimmed(v, RGB(150, 162, 192)), buf,
+    draw_text(dc, v->fontSmall, RGB(162, 176, 208), buf,
               300, 592, 200, 30, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
     draw_button(v, dc, &kBtnSelectBack, L"返回主菜单", 1,
@@ -1563,26 +1510,22 @@ static void draw_level_select(GameView* v, HDC dc)
 static void draw_score_fly(GameView* v, HDC dc)
 {
     ULONGLONG now, elapsed;
-    double t, fly, tx, ty, cx, cy, scale;
+    double t, tx, ty;
     wchar_t buf[32];
-    int fs;
     int value;
-    HFONT font;
-    HGDIOBJ oldFont;
-    RECT rc, rcShadow;
-    COLORREF gold = RGB(255, 214, 90);
-    COLORREF shadow = RGB(48, 30, 8);
-    HudState hud;
+    int ghost;
 
     if (!v || v->animMode != ANIM_TURN || v->animStage != STAGE_CLEAR) return;
 
-    hud = controller_hud(v->ctrl);
-    if (hud.goalCount > 0) {
-        value = v->curStepGoalGain;
-        tx = 252.0;                             /* 左上角收集进度文字位置 */
-    } else {
-        value = v->curStepScore;
-        tx = 230.0;                             /* 左上角总分文字位置 */
+    {
+        HudState hud = controller_hud(v->ctrl);
+        if (hud.goalCount > 0) {
+            value = v->curStepGoalGain;
+            tx = 252.0;                             /* 左上角收集进度文字位置 */
+        } else {
+            value = v->curStepScore;
+            tx = 230.0;                             /* 左上角总分文字位置 */
+        }
     }
     if (value <= 0) return;
     ty = 31.0;
@@ -1590,43 +1533,49 @@ static void draw_score_fly(GameView* v, HDC dc)
     now = GetTickCount64();
     elapsed = now - v->stageStart;
     t = clamp01((double)elapsed / (double)DUR_CLEAR);
-    if (t < 0.25) {
-        fly = 0.0;
-    } else {
-        fly = clamp01((t - 0.25) / 0.70);
-        fly = fly * fly * (3.0 - 2.0 * fly);   /* 平滑起步与到达 */
-    }
-
-    cx = v->flyStartX + (tx - v->flyStartX) * fly;
-    cy = v->flyStartY + (ty - v->flyStartY) * fly;
-    scale = 1.0 - 0.55 * fly;                   /* 逐渐变小：1.0 → 0.45 */
-    fs = (int)(42.0 * scale + 0.5);
-    if (fs < 16) fs = 16;
-
     wcopy(buf, 32, L"+");
     wappend_int(buf, 32, value);
 
-    font = CreateFontW(-fs, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
-                       DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                       CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Microsoft YaHei");
-    if (!font) return;
-    oldFont = SelectObject(dc, font);
-    SetBkMode(dc, TRANSPARENT);
-    rc.left = (LONG)(cx - 120);
-    rc.right = (LONG)(cx + 120);
-    rc.top = (LONG)(cy - 34);
-    rc.bottom = (LONG)(cy + 34);
-    rcShadow = rc;
-    rcShadow.left += 2;
-    rcShadow.right += 2;
-    rcShadow.top += 2;
-    rcShadow.bottom += 2;
-    SetTextColor(dc, shadow);
-    DrawTextW(dc, buf, -1, &rcShadow, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-    SetTextColor(dc, gold);
-    DrawTextW(dc, buf, -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-    SelectObject(dc, oldFont);
-    DeleteObject(font);
+    /* 拖尾：先画较淡的历史位置 */
+    for (ghost = 3; ghost >= 1; ghost--) {
+        double t2 = t - ghost * 0.055;
+        double fly, cx, cy, scale, alpha;
+        int fs;
+        if (t2 < 0.0) continue;
+        if (t2 < 0.25) fly = 0.0;
+        else {
+            fly = clamp01((t2 - 0.25) / 0.70);
+            fly = fly * fly * (3.0 - 2.0 * fly);
+        }
+        cx = v->flyStartX + (tx - v->flyStartX) * fly;
+        cy = v->flyStartY + (ty - v->flyStartY) * fly;
+        scale = 1.0 - 0.55 * fly;
+        alpha = 0.26 / (double)ghost;
+        fs = (int)(42.0 * scale + 0.5);
+        if (fs < 14) fs = 14;
+        gfx_text_fly(dc, fs, buf, (float)cx, (float)cy, (float)scale, (float)alpha);
+    }
+
+    /* 主体：缩放弹入 + 飞向 HUD */
+    {
+        double fly, cx, cy, scale, pop;
+        int fs;
+        if (t < 0.25) fly = 0.0;
+        else {
+            fly = clamp01((t - 0.25) / 0.70);
+            fly = fly * fly * (3.0 - 2.0 * fly);   /* 平滑起步与到达 */
+        }
+        cx = v->flyStartX + (tx - v->flyStartX) * fly;
+        cy = v->flyStartY + (ty - v->flyStartY) * fly;
+        scale = 1.0 - 0.55 * fly;
+        if (t < 0.16) {
+            pop = 0.72 + 0.28 * ease_out(t / 0.16);
+            scale *= pop;
+        }
+        fs = (int)(42.0 * scale + 0.5);
+        if (fs < 14) fs = 14;
+        gfx_text_fly(dc, fs, buf, (float)cx, (float)cy, (float)scale, 1.0f);
+    }
 }
 
 static void view_render(GameView* v)
@@ -1634,25 +1583,28 @@ static void view_render(GameView* v)
     HudState hud;
     HDC dc;
     int overlay;
-    RECT full;
+    ULONGLONG now;
 
     if (!v || !v->memDC || !v->ctrl) return;
     dc = v->memDC;
+    now = GetTickCount64();
+    gfx_begin_frame(dc, now);
+    gfx_background(dc);
 
     if (v->screen == SCREEN_MENU) {
-        v->dim = 0.0;
         v->gemAlpha = 1.0;
         v->hover = menu_hit_test(v, v->mouseX, v->mouseY);
         draw_menu(v, dc);
         v->dirty = 0;
+        gfx_end_frame();
         return;
     }
     if (v->screen == SCREEN_RULES) {
-        v->dim = 0.0;
         v->gemAlpha = 1.0;
         v->hover = rules_hit_test(v, v->mouseX, v->mouseY);
         draw_rules(v, dc);
         v->dirty = 0;
+        gfx_end_frame();
         return;
     }
     if (v->screen == SCREEN_LEVEL_SELECT) {
@@ -1662,17 +1614,18 @@ static void view_render(GameView* v)
             POINT pt;
             pt.x = v->mouseX;
             pt.y = v->mouseY;
-            v->dim = 0.55;
             v->hover = PtInRect(&kBtnPopupStart, pt) ? BTN_POPUP_START : BTN_NONE;
             draw_level_select(v, dc);
-            v->dim = 0.0;
+            /* 底层压暗 + 径向聚焦到弹窗 */
+            gfx_overlay_rect(dc, 0, 0, WIN_W, WIN_H, 4, 6, 20, 112);
+            gfx_radial_focus(dc, 400.0f, 325.0f, 390.0f, 0.30f);
             draw_level_popup(v, dc, v->pendingLevel);
         } else {
-            v->dim = 0.0;
             v->hover = select_hit_test(v, v->mouseX, v->mouseY);
             draw_level_select(v, dc);
         }
         v->dirty = 0;
+        gfx_end_frame();
         return;
     }
 
@@ -1684,36 +1637,56 @@ static void view_render(GameView* v)
             hud.goalCollected = v->animGoalShown;
         }
     }
-    if (v->hintValid && GetTickCount64() >= v->hintUntil) v->hintValid = 0;
+    if (v->hintValid && now >= v->hintUntil) v->hintValid = 0;
     overlay = (hud.phase == PHASE_LEVEL_CLEAR || hud.phase == PHASE_GAME_OVER);
+
+    if (overlay) {
+        if (!v->overlayShown) {
+            v->overlayShown = 1;
+            v->overlayStart = now;
+            v->overlayStars = controller_stars(v->ctrl);
+            effect_spawn_confetti(v->fx, hud.phase == PHASE_LEVEL_CLEAR);
+        }
+    } else {
+        v->overlayShown = 0;
+    }
 
     v->hover = view_hit_test(v, v->mouseX, v->mouseY, &hud);
 
-    /* 结算遮罩时把底层（棋盘、HUD）压暗 */
-    v->dim = overlay ? 0.60 : 0.0;
+    /* 结算遮罩时底层宝石降低透明度 */
     v->gemAlpha = overlay ? 0.32 : 1.0;
 
-    full.left = 0;
-    full.top = 0;
-    full.right = WIN_W;
-    full.bottom = WIN_H;
-    fill_solid_rect(dc, &full, dimmed(v, RGB(24, 28, 44)));
+    {
+        int shx = 0, shy = 0;
+        effect_shake_offset(v->fx, &shx, &shy);
+        gfx_push_translate((float)shx, (float)shy);
 
-    draw_hud(v, dc, &hud);
-    draw_board_background(v, dc);
-    render_board_content(v, dc, &hud);
-    draw_side_panel(v, dc, &hud);
-    if (v->animMode == ANIM_TURN && v->animStage == STAGE_CLEAR) {
-        draw_score_fly(v, dc);
+        draw_hud(v, dc, &hud);
+        draw_board_background(v, dc);
+        render_board_content(v, dc, &hud);
+        draw_side_panel(v, dc, &hud);
+        effect_draw_world(v->fx, dc, (float)BOARD_X, (float)BOARD_Y,
+                          (float)CELL_SIZE, BOARD_COLS, BOARD_ROWS);
+        if (v->animMode == ANIM_TURN && v->animStage == STAGE_CLEAR) {
+            draw_score_fly(v, dc);
+        }
+        gfx_pop_translate();
     }
 
     if (overlay) {
-        v->dim = 0.0;
         v->gemAlpha = 1.0;
+        /* 更深的遮罩 + 径向聚焦到结算面板 */
+        gfx_overlay_rect(dc, 0, 0, WIN_W, WIN_H, 4, 7, 20, 152);
+        gfx_radial_focus(dc, 400.0f, 325.0f, 400.0f, 0.44f);
+        if (hud.phase == PHASE_GAME_OVER) {
+            gfx_vignette(dc, 130, 12, 24, 105);
+        }
         draw_overlay(v, dc, &hud);
+        effect_draw_overlay(v->fx, dc);
     }
 
     v->dirty = 0;
+    gfx_end_frame();
 }
 
 static void view_present(GameView* v)
@@ -1745,6 +1718,43 @@ static void clear_transient(GameView* v)
     v->animStep = 0;
     v->animStepCount = 0;
     v->scoreFlashUntil = 0;
+    v->overlayShown = 0;
+    v->overlayStart = 0;
+    v->overlayStars = 0;
+}
+
+/* 进入某一轮消除阶段时生成对应特效（碎片、冲击环、光束、震屏等） */
+static void spawn_step_effects(GameView* v)
+{
+    int i;
+    if (!v || !v->fx) return;
+    for (i = 0; i < v->curClearedCount; i++) {
+        Pos p = v->curCleared[i];
+        Gem g;
+        float cx, cy;
+        if (!board_in_bounds(p.r, p.c)) continue;
+        g = v->curBefore.cells[p.r][p.c];
+        if (g.color >= GEM_EMPTY) continue;
+        cx = (float)(BOARD_X + (p.c + 0.5) * CELL_SIZE);
+        cy = (float)(BOARD_Y + (p.r + 0.5) * CELL_SIZE);
+        switch ((Special)g.special) {
+        case SPECIAL_LINE_H:
+            effect_spawn_line(v->fx, 1, p.r, (int)g.color);
+            break;
+        case SPECIAL_LINE_V:
+            effect_spawn_line(v->fx, 0, p.c, (int)g.color);
+            break;
+        case SPECIAL_BOMB:
+            effect_spawn_bomb(v->fx, cx, cy, (int)g.color);
+            break;
+        case SPECIAL_RAINBOW:
+            effect_spawn_rainbow(v->fx);
+            break;
+        default:
+            effect_spawn_clear(v->fx, cx, cy, (int)g.color, v->curCombo);
+            break;
+        }
+    }
 }
 
 static void finish_view_animation(GameView* v)
@@ -1896,6 +1906,7 @@ static int update_animation(GameView* v)
             load_anim_step(v);
             v->animStage = STAGE_CLEAR;
             v->stageStart = now;
+            spawn_step_effects(v);
         }
         v->dirty = 1;
         return 1;
@@ -1931,6 +1942,7 @@ static int update_animation(GameView* v)
         load_anim_step(v);
         v->animStage = STAGE_CLEAR;
         v->stageStart = now;
+        spawn_step_effects(v);
     }
     v->dirty = 1;
     return 1;
@@ -1945,6 +1957,9 @@ static void view_on_click(GameView* v, int x, int y)
     POINT pt;
 
     if (!v || !v->ctrl) return;
+    v->clickFlash = 1;
+    v->clickFlashUntil = GetTickCount64() + 130;
+    v->dirty = 1;
 
     if (v->screen == SCREEN_MENU) {
         int hit = menu_hit_test(v, x, y);
@@ -1977,6 +1992,7 @@ static void view_on_click(GameView* v, int x, int y)
             if (PtInRect(&kBtnPopupStart, p)) {
                 int idx = v->pendingLevel;
                 v->pendingLevel = -1;
+                v->popupStart = 0;
                 if (idx >= 0 && idx < v->levelCount) {
                     controller_start_level(v->ctrl, idx);
                     clear_transient(v);
@@ -1986,6 +2002,7 @@ static void view_on_click(GameView* v, int x, int y)
             } else if (x < POPUP_X || x >= POPUP_X + POPUP_W ||
                        y < POPUP_Y || y >= POPUP_Y + POPUP_H) {
                 v->pendingLevel = -1;   /* 点击弹窗外部关闭 */
+                v->popupStart = 0;
                 v->dirty = 1;
             }
             return;
@@ -2005,6 +2022,7 @@ static void view_on_click(GameView* v, int x, int y)
                 int idx = hit - BTN_LEVEL_BASE;
                 if (idx >= 0 && idx < v->levelCount) {
                     v->pendingLevel = idx;   /* 先弹出任务确认窗 */
+                    v->popupStart = GetTickCount64();
                     v->dirty = 1;
                 }
             }
@@ -2149,6 +2167,7 @@ static LRESULT CALLBACK view_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             } else if (v->screen == SCREEN_LEVEL_SELECT) {
                 if (v->pendingLevel >= 0) {
                     v->pendingLevel = -1;
+                    v->popupStart = 0;
                 } else {
                     v->screen = SCREEN_MENU;
                 }
@@ -2202,6 +2221,12 @@ static void destroy_resources(GameView* v)
         if (v->gemBrush[i]) DeleteObject(v->gemBrush[i]);
         if (v->gemLightBrush[i]) DeleteObject(v->gemLightBrush[i]);
     }
+    if (v->fx) {
+        effect_destroy(v->fx);
+        v->fx = NULL;
+    }
+    gem_render_shutdown();
+    gfx_shutdown();
 }
 
 GameView* view_create(GameController* controller, const LevelConfig* levels, int levelCount)
@@ -2211,7 +2236,6 @@ GameView* view_create(GameController* controller, const LevelConfig* levels, int
     WNDCLASSEXW wc;
     RECT rc;
     DWORD style;
-    int i;
     static const wchar_t* kClassName = L"GemCrusherViewWnd";
 
     if (!controller) return NULL;
@@ -2246,11 +2270,20 @@ GameView* view_create(GameController* controller, const LevelConfig* levels, int
     v->fontButton = make_font(22, FW_BOLD);
     v->fontBig    = make_font(46, FW_BOLD);
     v->fontHuge   = make_font(50, FW_BOLD);
+    gfx_register_fonts(v->fontTitle, v->fontNormal, v->fontSmall,
+                       v->fontButton, v->fontBig, v->fontHuge);
 
-    for (i = 0; i < 5; i++) {
-        v->gemPen[i] = CreatePen(PS_SOLID, 2, kGemEdge[i]);
-        v->gemBrush[i] = CreateSolidBrush(kGemFill[i]);
-        v->gemLightBrush[i] = CreateSolidBrush(kGemLight[i]);
+    if (!gfx_init()) {
+        destroy_resources(v);
+        free(v);
+        return NULL;
+    }
+    gem_render_init();
+    v->fx = effect_create();
+    if (!v->fx) {
+        destroy_resources(v);
+        free(v);
+        return NULL;
     }
 
     memset(&wc, 0, sizeof(wc));
@@ -2299,10 +2332,27 @@ void view_destroy(GameView* v)
     free(v);
 }
 
+static int board_has_rainbow(GameView* v)
+{
+    const BoardModel* b;
+    int r, c;
+    if (!v || !v->ctrl) return 0;
+    b = controller_board(v->ctrl);
+    if (!b) return 0;
+    for (r = 0; r < BOARD_ROWS; r++) {
+        for (c = 0; c < BOARD_COLS; c++) {
+            if (b->grid[r][c].special == SPECIAL_RAINBOW) return 1;
+        }
+    }
+    return 0;
+}
+
 int view_run(GameView* v)
 {
     MSG msg;
     int quitCode = 0;
+    ULONGLONG lastRainbowAnim = 0;
+    ULONGLONG lastPopupAnim = 0;
 
     if (!v || !v->hwnd) return 1;
 
@@ -2323,13 +2373,31 @@ int view_run(GameView* v)
         if (!v->running) break;
 
         {
+            ULONGLONG now = GetTickCount64();
             int animating = update_animation(v);
-            if (animating) v->dirty = 1;
+            int fxActive = v->fx ? effect_active(v->fx) : 0;
+            int overlayAnim = (v->overlayShown && v->overlayStart &&
+                               now < v->overlayStart + 2200);
+            int rainbowAnim = 0;
+            int popupAnim = 0;
+            if (v->screen == SCREEN_GAME && now - lastRainbowAnim >= 90 &&
+                board_has_rainbow(v)) {
+                lastRainbowAnim = now;
+                rainbowAnim = 1;
+            }
+            if (v->screen == SCREEN_LEVEL_SELECT && v->pendingLevel >= 0) {
+                if (v->popupStart && now < v->popupStart + 760) popupAnim = 1;
+                if (v->hover == BTN_POPUP_START && now - lastPopupAnim >= 30) {
+                    lastPopupAnim = now;
+                    popupAnim = 1;
+                }
+            }
+            if (animating || fxActive || overlayAnim || rainbowAnim || popupAnim) v->dirty = 1;
             if (v->dirty) {
                 view_render(v);
                 view_present(v);
             }
-            if (animating) Sleep(14);
+            if (animating || fxActive || overlayAnim || popupAnim) Sleep(14);
             else Sleep(8);
         }
     }
